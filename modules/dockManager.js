@@ -31,7 +31,7 @@ import { createGlassPanel, applyPanelRadius } from './glass.js';
 import { dockGeometryStatus, dockTargetY } from './dockGeometry.js';
 import { LauncherEntryWatcher } from './launcherEntry.js';
 import { AppearanceManager, applyAppearanceClass, blurBrightnessFor } from './appearance.js';
-import { clamp, getActorGeometry } from './utils.js';
+import { clamp, getActorGeometry, openWithApp } from './utils.js';
 import { animateSpring, cancelSpring, SPRING } from './animations.js';
 import { DockAppIcon } from './dockAppIcon.js';
 import { DockFolderIcon } from './dockFolderIcon.js';
@@ -2058,12 +2058,20 @@ export class DockManager {
         // Stack, not by us, so DockManager's own 'drag-end' wiring never
         // sees it — and ui/dnd.js has no "pointer left this target" call
         // at all. A global drag monitor is the one hook that runs on every
-        // motion of every drag: clear the highlight here, and the target
-        // walk immediately afterwards re-adds it to whichever icon is
-        // actually under the pointer. CONTINUE so the walk still happens.
+        // motion of every drag: clear stale feedback here, then identify
+        // app icons by their stage bounds for stack-entry drags. This also
+        // covers cases where picking lands on a child or overlay instead
+        // of the app icon's own delegate.
         this._dragMonitor = {
-            dragMotion: () => {
+            dragMotion: event => {
                 this._clearDropFeedback();
+                if (event.source?.stackEntryUri) {
+                    const target = this._appIconAtStagePoint(event.x, event.y);
+                    if (target) {
+                        target.add_style_class_name('macos-dock-drop-target');
+                        return DND.DragMotionResult.COPY_DROP;
+                    }
+                }
                 return DND.DragMotionResult.CONTINUE;
             },
             dragDrop: () => {
@@ -2125,6 +2133,17 @@ export class DockManager {
             icon.clearDropFeedback?.();
     }
 
+    _appIconAtStagePoint(x, y) {
+        return this._appsBox.get_children().find(icon => {
+            if (!icon.app || icon.app.is_window_backed())
+                return false;
+            const [left, top] = icon.get_transformed_position();
+            const [width, height] = icon.get_transformed_size();
+            return x >= left && x <= left + width &&
+                y >= top && y <= top + height;
+        }) ?? null;
+    }
+
     _droppedAwayFromDock() {
         if (!this._dockActor)
             return false;
@@ -2176,6 +2195,15 @@ export class DockManager {
     }
 
     _onAppsDragOver(source, x) {
+        if (source?.stackEntryUri) {
+            const [pointerX, pointerY] = global.get_pointer();
+            const target = this._appIconAtStagePoint(pointerX, pointerY);
+            if (!target)
+                return DND.DragMotionResult.NO_DROP;
+            target.add_style_class_name('macos-dock-drop-target');
+            return DND.DragMotionResult.COPY_DROP;
+        }
+
         const app = source?.app;
         if (!app || app.is_window_backed())
             return DND.DragMotionResult.NO_DROP;
@@ -2197,6 +2225,15 @@ export class DockManager {
     }
 
     _onAppsDrop(source, x) {
+        if (source?.stackEntryUri) {
+            const [pointerX, pointerY] = global.get_pointer();
+            const target = this._appIconAtStagePoint(pointerX, pointerY);
+            if (!target)
+                return false;
+            openWithApp(target.app, source.stackEntryUri);
+            return true;
+        }
+
         const app = source?.app;
         if (!app || app.is_window_backed())
             return false;
