@@ -20,7 +20,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 
-import { listDirectory, iconForEntry, clamp } from './utils.js';
+import { listDirectory, sameEntry, iconForEntry, clamp } from './utils.js';
 
 // Back-to-front, so a plain add_child() loop already paints in the right
 // order. `scale` is a fraction of the dock's icon size; `dx`/`dy` offset
@@ -93,6 +93,8 @@ class DockFolderIcon extends St.Button {
         this._iconSize = iconSize;
         this._entries = [];
         this._refreshId = 0;
+        this._listing = null;
+        this._refreshAgain = false;
         this._monitorRetryId = 0;
         this._fallbackRefreshId = 0;
 
@@ -142,7 +144,6 @@ class DockFolderIcon extends St.Button {
         // and so a running one keeps its measured rate across refreshes.
         this._downloads = new Map();
         this._progressId = 0;
-        this._pollGeneration = 0;
         this._sweepDuration = 0;
         this._progressCancellable = null;
         this._destroyed = false;
@@ -157,7 +158,11 @@ class DockFolderIcon extends St.Button {
         this._watchFolder();
         this._refresh();
         this._fallbackRefreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FALLBACK_REFRESH_MS, () => {
-            this._refresh();
+            // Continuous writes can keep rescheduling the debounce timer.
+            if (!this._listing) {
+                this._cancelPendingRefresh();
+                this._refresh();
+            }
             return GLib.SOURCE_CONTINUE;
         });
 
@@ -170,15 +175,13 @@ class DockFolderIcon extends St.Button {
             // outstanding transfer. The cancellable stops most of them; this
             // flag covers the ones already past the point of cancelling.
             this._destroyed = true;
-            this._progressCancellable?.cancel();
-            this._progressCancellable = null;
+            this._listing?.cancel();
             this._stopWatching();
             this._cancelPendingRefresh();
             if (this._fallbackRefreshId) {
                 GLib.Source.remove(this._fallbackRefreshId);
                 this._fallbackRefreshId = 0;
             }
-            this._stopSweep();
             this._stopProgress();
         });
     }
@@ -205,18 +208,27 @@ class DockFolderIcon extends St.Button {
      * network-backed) folder would stall every window on the desktop.
      */
     _refresh() {
-        const path = this.config.path;
-        listDirectory(path, entries => {
-            // The folder may have been reconfigured, or the icon destroyed,
-            // while the enumeration was in flight. `_destroyed` is checked
-            // before get_stage(), because calling any method on an already-
-            // disposed GObject is itself the critical we are avoiding.
-            if (this._destroyed || !this.get_stage() || this.config.path !== path)
+        if (this._listing) {
+            this._refreshAgain = true;
+            return;
+        }
+        this._listing = new Gio.Cancellable();
+        listDirectory(this.config.path, (entries, partials) => {
+            this._listing = null;
+            if (this._destroyed || !this.get_stage())
                 return;
-            this._entries = entries;
-            this._rebuild();
-            this._syncDownloadState();
-        });
+
+            if (entries.length !== this._entries.length ||
+                entries.some((entry, i) => !sameEntry(this._entries[i], entry))) {
+                this._entries = entries;
+                this._rebuild();
+            }
+            this._syncDownloadState(partials);
+            if (this._refreshAgain) {
+                this._refreshAgain = false;
+                this._scheduleRefresh();
+            }
+        }, { cancellable: this._listing, limit: PREVIEW_LAYERS.length, preview: true });
     }
 
     _scheduleRefresh() {
@@ -371,10 +383,8 @@ class DockFolderIcon extends St.Button {
      * Keyed by path so a download that is already being measured keeps its
      * history (and therefore its rate) across a folder refresh.
      */
-    _syncDownloadState() {
-        const partials = new Set(this._entries.filter(e => e.partial).map(e => e.path));
-
-        for (const path of [...this._downloads.keys()]) {
+    _syncDownloadState(partials) {
+        for (const path of this._downloads.keys()) {
             if (!partials.has(path))
                 this._downloads.delete(path);
         }
@@ -383,29 +393,23 @@ class DockFolderIcon extends St.Button {
                 this._downloads.set(path, { size: -1, allocated: -1, quiet: 0, rate: 0, at: 0 });
         }
 
-        if (this._downloads.size === 0)
-            this._stopProgress();
-        else
-            this._startProgress();
-    }
-
-    _startProgress() {
-        this._progressTrack.show();
-        if (this._progressId)
-            return;
-        this._pollProgress();
-        this._progressId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PROGRESS_POLL_MS, () => {
+        if (this._downloads.size === 0) {
+            if (this._progressId || this._progressCancellable)
+                this._stopProgress();
+        } else if (!this._progressId) {
             this._pollProgress();
-            return GLib.SOURCE_CONTINUE;
-        });
+        }
     }
 
-    _stopProgress() {
+    _stopProgress(clear = true) {
+        this._progressCancellable?.cancel();
+        this._progressCancellable = null;
         if (this._progressId) {
             GLib.Source.remove(this._progressId);
             this._progressId = 0;
         }
-        this._downloads.clear();
+        if (clear)
+            this._downloads.clear();
         this._stopSweep();
         this._progressTrack?.hide();
     }
@@ -416,10 +420,10 @@ class DockFolderIcon extends St.Button {
             return;
         }
 
-        // A fresh cancellable per tick, so the previous tick's queries are
-        // abandoned rather than piling up if the filesystem is slow (a
-        // network mount, a spun-down disk). Cancelled on destroy too.
-        this._progressCancellable?.cancel();
+        // Give a slow filesystem time to finish. Cancelling every 700 ms
+        // could starve a query and misinterpret cancellation as deletion.
+        if (this._progressCancellable)
+            return;
         this._progressCancellable = new Gio.Cancellable();
         const cancellable = this._progressCancellable;
 
@@ -427,10 +431,11 @@ class DockFolderIcon extends St.Button {
         // once, when the last of them has answered, so a folder with three
         // downloads still repaints the bar exactly once per tick.
         let outstanding = this._downloads.size;
-        const generation = ++this._pollGeneration;
         const done = () => {
-            if (--outstanding === 0 && generation === this._pollGeneration && !this._destroyed)
-                this._drawProgress();
+            if (--outstanding !== 0)
+                return;
+            this._progressCancellable = null;
+            this._drawProgress();
         };
 
         for (const [path, state] of this._downloads) {
@@ -438,21 +443,19 @@ class DockFolderIcon extends St.Button {
                 'standard::size,unix::blocks',
                 Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable,
                 (source, result) => {
-                    if (this._destroyed)
+                    if (cancellable.is_cancelled())
                         return;
-                    let info = null;
+                    if (this._downloads.get(path) !== state) {
+                        done();
+                        return;
+                    }
                     try {
-                        info = source.query_info_finish(result);
+                        this._measure(state, source.query_info_finish(result));
                     } catch (error) {
                         // Gone — finished and renamed, or cancelled. The
                         // folder monitor is about to re-list either way.
                         this._downloads.delete(path);
-                        done();
-                        return;
                     }
-                    this._measure(state, info);
-                    if (state.quiet >= PROGRESS_STALL_POLLS)
-                        this._downloads.delete(path);
                     done();
                 });
         }
@@ -473,18 +476,11 @@ class DockFolderIcon extends St.Button {
         // Progress is whichever of the two actually moved: a growing file
         // reports it through its size, a preallocated one through its
         // allocation.
-        const written = Math.max(size === -1 ? 0 : size, allocated);
-        const previous = Math.max(state.size, state.allocated);
-
-        if (state.at > 0 && written > previous)
-            state.rate = ((written - previous) * 1000) / Math.max(1, now - state.at);
-
-        if (size === state.size && allocated === state.allocated) {
-            state.quiet += 1;
-            state.rate = 0;
-        } else {
-            state.quiet = 0;
-        }
+        const growth = size !== state.size ? size - state.size : allocated - state.allocated;
+        state.rate = state.at > 0 && growth > 0
+            ? growth * 1000 / Math.max(1, now - state.at)
+            : 0;
+        state.quiet = growth === 0 ? state.quiet + 1 : 0;
 
         state.size = size;
         state.allocated = allocated;
@@ -497,16 +493,15 @@ class DockFolderIcon extends St.Button {
     }
 
     _drawProgress() {
-        if (this._downloads.size === 0) {
-            this._stopProgress();
-            return;
-        }
-
+        let active = false;
         let total = 0;
         let written = 0;
         let rate = 0;
         let everyTotalKnown = true;
         for (const state of this._downloads.values()) {
+            if (state.quiet >= PROGRESS_STALL_POLLS || state.size < 0)
+                continue;
+            active = true;
             rate += state.rate;
             if (state.hasTotal) {
                 total += state.size;
@@ -516,6 +511,19 @@ class DockFolderIcon extends St.Button {
             }
         }
 
+        // Keep stalled measurements for the next folder refresh. Forgetting
+        // them makes an abandoned .part look new again every three seconds.
+        if (!active) {
+            this._stopProgress(false);
+            return;
+        }
+        if (!this._progressId) {
+            this._progressTrack.show();
+            this._progressId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PROGRESS_POLL_MS, () => {
+                this._pollProgress();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
         const inner = Math.max(1, this._progressTrack.width - 2);
         // Partial knowledge is not shown as a fraction: a bar reading 40%
         // while a second, unmeasurable transfer runs alongside it would be
@@ -613,13 +621,20 @@ class DockFolderIcon extends St.Button {
 
     setConfig(config) {
         const pathChanged = this.config.path !== config.path;
+        const iconChanged = this.config.icon !== config.icon;
         this.config = config;
         if (pathChanged) {
+            this._cancelPendingRefresh();
+            this._listing?.cancel();
+            this._listing = null;
+            this._refreshAgain = false;
+            this._stopProgress();
             this._entries = [];
             this._watchFolder();
             this._refresh();
         }
-        this._rebuild();
+        if (pathChanged || (iconChanged && !this._entries.length))
+            this._rebuild();
     }
 
     setIconSize(size) {

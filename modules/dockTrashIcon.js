@@ -96,9 +96,19 @@ class DockTrashIcon extends St.Button {
         // trash (or dragging something into it from Files) updates the
         // dock immediately instead of on the next login.
         this._trashFile = Gio.File.new_for_uri('trash:///');
+        this._refreshId = 0;
         try {
             this._monitor = this._trashFile.monitor_directory(Gio.FileMonitorFlags.NONE, null);
-            this._monitor.connect('changed', () => this._updateState());
+            this._monitor.connect('changed', () => {
+                // A bulk operation emits one or more signals per file.
+                if (this._refreshId)
+                    return;
+                this._refreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                    this._refreshId = 0;
+                    this._updateState();
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
         } catch (error) {
             this._monitor = null; // no gvfs trash backend — keep the static icon
         }
@@ -107,6 +117,8 @@ class DockTrashIcon extends St.Button {
         this.connect('destroy', () => {
             this._monitor?.cancel();
             this._monitor = null;
+            if (this._refreshId)
+                GLib.Source.remove(this._refreshId);
             this._cancellable?.cancel();
         });
     }
@@ -116,7 +128,8 @@ class DockTrashIcon extends St.Button {
         // process, where a synchronous enumerate on a gvfs-backed URI
         // could stall every window on the desktop, not just the dock.
         this._cancellable?.cancel();
-        this._cancellable = new Gio.Cancellable();
+        const cancellable = new Gio.Cancellable();
+        this._cancellable = cancellable;
 
         // Enough attributes to build the peek, and enough entries to pick
         // the newest rather than whichever the backend happens to hand
@@ -126,21 +139,28 @@ class DockTrashIcon extends St.Button {
         this._trashFile.enumerate_children_async(
             'standard::type,standard::name,standard::display-name,standard::icon,standard::content-type,time::modified,trash::deletion-date',
             Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT,
-            this._cancellable, (source, result) => {
+            cancellable, (source, result) => {
                 let enumerator;
                 try {
                     enumerator = source.enumerate_children_finish(result);
                 } catch (error) {
                     return; // cancelled, or no trash backend available
                 }
-                enumerator.next_files_async(20, GLib.PRIORITY_DEFAULT, this._cancellable, (src, res) => {
+                if (cancellable.is_cancelled()) {
+                    enumerator.close_async(GLib.PRIORITY_DEFAULT, null, () => {});
+                    return;
+                }
+                enumerator.next_files_async(20, GLib.PRIORITY_DEFAULT, cancellable, (src, res) => {
                     let infos = [];
                     try {
                         infos = src.next_files_finish(res);
                     } catch (error) {
                         return;
+                    } finally {
+                        enumerator.close_async(GLib.PRIORITY_DEFAULT, null, () => {});
                     }
-                    enumerator.close_async(GLib.PRIORITY_DEFAULT, null, () => {});
+                    if (cancellable.is_cancelled())
+                        return;
 
                     const entries = infos.map(info => ({
                         name: info.get_display_name(),

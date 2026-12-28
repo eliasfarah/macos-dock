@@ -36,13 +36,11 @@ export function generateStackId() {
     return `stack-${GLib.uuid_string_random()}`;
 }
 
-/**
- * Lists the contents of a directory asynchronously and invokes
- * `callback(entries)` on completion. `entries` is always an array
- * (empty on error), newest first — see sortEntries().
- */
+// Limited views only need ordering information for most files. Asking
+// GIO for icons and cached thumbnails can trigger additional I/O per file.
+const ORDER_ATTRIBUTES = 'standard::name,standard::display-name,time::modified,time::created';
 const ENUMERATE_ATTRIBUTES = [
-    'standard::name',
+    ORDER_ATTRIBUTES,
     // Required, not optional: info.get_file_type() reads this attribute
     // and a GFileInfo queried without it fails an internal assertion
     // ("GFileInfo created without standard::type" / "should not be
@@ -50,22 +48,13 @@ const ENUMERATE_ATTRIBUTES = [
     // being answered from real data. Silent until the shell is run with
     // --debug-control, which is how it finally showed up.
     'standard::type',
-    'standard::display-name',
     'standard::icon',
-    'standard::content-type',
-    'standard::size',
+    'time::modified-usec',
     // Populated only if a thumbnail was already generated and cached
     // (e.g. by Nautilus) under the freedesktop thumbnail spec — cheap
     // to query, no extra dependency, and covers the common case.
     'thumbnail::path',
     'thumbnail::is-valid',
-    // Ordering. `time::created` is the closest thing GIO exposes to
-    // Finder's "Date Added" — it is the inode change/birth time, so a
-    // file copied into the folder today sorts as new even if its
-    // modification time is years old. Not every filesystem records it,
-    // hence the fallback to `time::modified` in sortEntries().
-    'time::modified',
-    'time::created',
 ].join(',');
 
 const ENUMERATE_BATCH_SIZE = 50;
@@ -98,8 +87,7 @@ export function finalDownloadName(name) {
     return name;
 }
 
-function toEntry(enumerator, info) {
-    const child = enumerator.get_child(info);
+function entryOrder(info) {
     const name = info.get_display_name();
     const partial = isPartialDownload(name);
     // Seconds, not the GLib.DateTime object: this is only ever compared,
@@ -109,17 +97,33 @@ function toEntry(enumerator, info) {
     const modified = info.get_attribute_uint64('time::modified');
     return {
         name: partial ? finalDownloadName(name) : name,
+        partial,
+        time: created || modified || 0,
+        modified,
+    };
+}
+
+function toEntry(child, info, order = entryOrder(info)) {
+    return {
+        ...order,
+        modifiedUsec: info.get_attribute_uint32('time::modified-usec'),
         gicon: info.get_icon(),
-        contentType: info.get_content_type(),
         uri: child.get_uri(),
         path: child.get_path(),
-        size: info.get_size(),
         isDirectory: info.get_file_type() === Gio.FileType.DIRECTORY,
         thumbnailPath: info.get_attribute_byte_string('thumbnail::path'),
         thumbnailValid: info.get_attribute_boolean('thumbnail::is-valid'),
-        partial,
-        time: created || modified || 0,
     };
+}
+
+// Parked rows and preview layers may be reused only while the file still
+// looks the same. A thumbnail may become available between two reads.
+export function sameEntry(a, b) {
+    return a.uri === b.uri && a.name === b.name &&
+        a.time === b.time && a.modified === b.modified && a.modifiedUsec === b.modifiedUsec &&
+        a.isDirectory === b.isDirectory && a.thumbnailPath === b.thumbnailPath &&
+        a.thumbnailValid === b.thumbnailValid &&
+        (a.gicon === b.gicon || !!(a.gicon && b.gicon && a.gicon.equal(b.gicon)));
 }
 
 /**
@@ -134,63 +138,117 @@ function toEntry(enumerator, info) {
  * a wide margin, and letting it take the front of the pile would replace
  * the icon with a generic "unknown file" glyph for the whole download.
  */
+function compareEntries(a, b) {
+    if (a.partial !== b.partial)
+        return a.partial ? 1 : -1;
+    if (a.time !== b.time)
+        return b.time - a.time;
+    return a.name.localeCompare(b.name);
+}
+
 export function sortEntries(entries) {
-    return entries.sort((a, b) => {
-        if (a.partial !== b.partial)
-            return a.partial ? 1 : -1;
-        if (a.time !== b.time)
-            return b.time - a.time;
-        return a.name.localeCompare(b.name);
+    return entries.sort(compareEntries);
+}
+
+// Fetch the expensive attributes only for the selected files. Keep their
+// order even if the async replies arrive out of order. A file can vanish
+// between enumeration and lookup (e.g. a completed download).
+function loadSelected(entries, cancellable, callback) {
+    let pending = entries.length;
+    const selected = new Array(pending);
+    entries.forEach(({ child }, index) => {
+        child.query_info_async(ENUMERATE_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT, cancellable, (file, result) => {
+                try {
+                    selected[index] = toEntry(file, file.query_info_finish(result));
+                } catch (error) {
+                    if (!cancellable?.is_cancelled() && !error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                        logError(error, 'macOS Dock Stack: failed to read item');
+                }
+                if (--pending === 0 && !cancellable?.is_cancelled())
+                    callback(selected.filter(Boolean));
+            });
     });
 }
 
-export function listDirectory(path, callback) {
+/**
+ * Return the newest entries and, for the dock preview, all download paths
+ * even when they fall outside the limit. Cancellation suppresses delivery.
+ */
+export function listDirectory(path, callback, { cancellable = null, limit = Infinity, preview = false } = {}) {
     const file = Gio.File.new_for_path(path);
-    file.enumerate_children_async(
-        ENUMERATE_ATTRIBUTES,
-        Gio.FileQueryInfoFlags.NONE,
-        GLib.PRIORITY_DEFAULT,
-        null,
-        (source, result) => {
+    const partials = new Set();
+    const limited = Number.isFinite(limit);
+    const entries = [];
+
+    function collect(enumerator, info) {
+        const entry = entryOrder(info);
+        if (preview && entry.partial) {
+            partials.add(enumerator.get_child(info).get_path());
+            return;
+        }
+        if (!limited) {
+            entries.push(toEntry(enumerator.get_child(info), info, entry));
+            return;
+        }
+
+        // At most three pile layers or fifteen fan rows. Insert after
+        // ties, just like the full stable sort.
+        let index = entries.length;
+        while (index > 0 && compareEntries(entry, entries[index - 1]) < 0)
+            index--;
+        if (index < limit) {
+            entry.child = enumerator.get_child(info);
+            entries.splice(index, 0, entry);
+            if (entries.length > limit)
+                entries.pop();
+        }
+    }
+
+    function readBatch(enumerator) {
+        enumerator.next_files_async(ENUMERATE_BATCH_SIZE, GLib.PRIORITY_DEFAULT, cancellable, onBatch);
+    }
+
+    function onBatch(enumerator, result) {
+        let infos;
+        try {
+            infos = enumerator.next_files_finish(result);
+        } catch (error) {
+            if (!cancellable?.is_cancelled())
+                logError(error, 'macOS Dock Stack: failed to read directory entries');
+            infos = [];
+        }
+
+        if (infos.length && !cancellable?.is_cancelled()) {
+            for (const info of infos)
+                collect(enumerator, info);
+            readBatch(enumerator);
+            return;
+        }
+
+        enumerator.close_async(GLib.PRIORITY_DEFAULT, null, null);
+        if (cancellable?.is_cancelled())
+            return;
+        if (limited && entries.length)
+            loadSelected(entries, cancellable, selected => callback(selected, partials));
+        else
+            callback(sortEntries(entries), partials);
+    }
+
+    file.enumerate_children_async(limited ? ORDER_ATTRIBUTES : ENUMERATE_ATTRIBUTES,
+        Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, (source, result) => {
             let enumerator;
             try {
                 enumerator = source.enumerate_children_finish(result);
             } catch (error) {
-                logError(error, 'macOS Dock Stack: failed to enumerate directory');
-                callback([]);
+                if (!cancellable?.is_cancelled()) {
+                    logError(error, 'macOS Dock Stack: failed to enumerate directory');
+                    callback([], partials);
+                }
                 return;
             }
-
-            const entries = [];
-
-            // next_files_async, not the synchronous next_file() in a loop:
-            // this runs inside the compositor's process, so a blocking
-            // call here would stall every window and animation on the
-            // desktop, not just this extension, for large folders.
-            const readNextBatch = () => {
-                enumerator.next_files_async(ENUMERATE_BATCH_SIZE, GLib.PRIORITY_DEFAULT, null, (source2, result2) => {
-                    let infos;
-                    try {
-                        infos = source2.next_files_finish(result2);
-                    } catch (error) {
-                        logError(error, 'macOS Dock Stack: failed to read directory entries');
-                        infos = [];
-                    }
-
-                    if (infos.length === 0) {
-                        enumerator.close_async(GLib.PRIORITY_DEFAULT, null, () => {});
-                        callback(sortEntries(entries));
-                        return;
-                    }
-
-                    for (const info of infos)
-                        entries.push(toEntry(enumerator, info));
-                    readNextBatch();
-                });
-            };
-            readNextBatch();
-        }
-    );
+            readBatch(enumerator);
+        });
 }
 
 /**

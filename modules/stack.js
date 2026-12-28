@@ -9,7 +9,6 @@
 
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
-import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Pango from 'gi://Pango';
 import Graphene from 'gi://Graphene';
@@ -19,7 +18,7 @@ import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.j
 
 import { SPRING, animateSpring, animateStagger, cancelSpring } from './animations.js';
 import { createGlassPanel, createShadowActor } from './glass.js';
-import { listDirectory, launchUri, clamp, iconForEntry } from './utils.js';
+import { listDirectory, sameEntry, launchUri, clamp, iconForEntry } from './utils.js';
 import { AppearanceManager, applyAppearanceClass } from './appearance.js';
 
 const ITEM_WIDTH = 84;
@@ -121,53 +120,50 @@ export class Stack {
         this._clickCatcher = null;
         this._catcherPressId = 0;
         this._keyPressId = 0;
-        this._timeouts = [];
+        this._cancelStagger = null;
+        this._staggered = new Set();
+        this._listing = null;
 
         this._iconActor = null;
-        this._isOpen = false;
-        this._isAnimating = false;
+        this._phase = 'closed';
     }
 
-    get isOpen() { return this._isOpen; }
-    get isAnimating() { return this._isAnimating; }
+    get isOpen() { return this._phase === 'open'; }
+    get isAnimating() { return this._phase !== 'closed' && !this.isOpen; }
 
     // -- public lifecycle ---------------------------------------------
 
     openStack(iconActor) {
-        if (this._isAnimating)
-            return;
-        if (this._isOpen) {
+        if (this._phase === 'closing')
+            this._park();
+        if (this._phase !== 'closed') {
             this.closeStack();
             return;
         }
 
-        this._isAnimating = true;
+        this._phase = 'loading';
         this._iconActor = iconActor;
-
+        this._mode = this._resolveMode();
+        const limit = this._mode === 'fan' ? this._fanCapacity() : Infinity;
+        this._listing = new Gio.Cancellable();
         listDirectory(this.config.path, entries => {
-            // The icon may have been destroyed (dash rebuilt) while we
-            // were waiting on the async directory listing.
-            if (!this._iconActor || !this._iconActor.get_stage()) {
-                this._isAnimating = false;
+            this._listing = null;
+            if (iconActor._gone || !iconActor.get_stage()) {
+                this._phase = 'closed';
                 return;
             }
-
-            // Resolved once per open and reused by every step below, so
-            // the item actors, the panel geometry and the layout can
-            // never disagree about which view is being drawn.
-            this._mode = this._resolveMode(entries.length);
-
-            // Entries arrive newest-first (see utils.js sortEntries), so
-            // truncating from the end keeps the most recent files — which
-            // are the ones a Downloads stack exists to show.
-            const shown = this._mode === 'fan'
-                ? entries.slice(0, this._fanCapacity())
-                : entries;
-
+            this._phase = 'opening';
             this.createStack();
+            for (const actor of [this._shadow, this._panel]) {
+                if (actor.get_parent())
+                    Main.layoutManager.trackChrome(actor, { trackFullscreen: true });
+                else
+                    Main.layoutManager.addChrome(actor, { trackFullscreen: true });
+            }
             this._applyChromeForMode();
             this._applyPanelStyle();
-            this._syncItems(shown);
+            this._syncItems(entries);
+            this._gridWidget.opacity = 0;
 
             const origin = this.calculateOrigin(this._iconActor);
             const geometry = this.positionPanel(origin);
@@ -180,18 +176,30 @@ export class Stack {
             this.animateGlass();
             this.animateShadow();
             this.animatePanel(() => {
-                this._isAnimating = false;
-                this._isOpen = true;
+                this._phase = 'open';
                 this.animateItems();
             });
-        });
+        }, { cancellable: this._listing, limit });
     }
 
     closeStack() {
-        if (this._isAnimating || !this._isOpen)
+        if (this._phase === 'closed' || this._phase === 'closing')
             return;
+        if (this._phase === 'loading') {
+            this._listing.cancel();
+            this._listing = null;
+            this._phase = 'closed';
+            return;
+        }
 
-        this._isAnimating = true;
+        // A late opening timeout would replace a closing spring and its
+        // completion callback, leaving the stack stuck in 'closing'.
+        const items = this.isOpen ? this._animatedActors() : [];
+        for (const item of items)
+            this._staggered.add(item);
+        this._cancelStagger?.();
+        this._cancelStagger = null;
+        this._phase = 'closing';
         this._releaseInput();
 
         const speed = this._settings.animationSpeed;
@@ -206,67 +214,69 @@ export class Stack {
                 { scale_x: 0.05, scale_y: 0.05, opacity: 0, rotation_angle_x: tilt },
                 {
                     duration: 340, speed, preset,
-                    onComplete: () => {
-                        this._isOpen = false;
-                        this._isAnimating = false;
-                        // Actors are parked (hidden, tiny, out of the
-                        // input path) rather than destroyed, so
-                        // reopening the same stack reuses the glass
-                        // panel instead of rebuilding it from scratch.
-                        //
-                        // The stagger timeout ids are not: every open/close
-                        // pair appended a dozen more to this array and only
-                        // destroyStack() ever emptied it, so a stack opened
-                        // repeatedly across a session accumulated ids for
-                        // sources that had long since fired and removed
-                        // themselves. Harmless individually, unbounded in
-                        // aggregate — and it made destroyStack() walk a list
-                        // of thousands of stale ids looking each one up in
-                        // the main context.
-                        this._timeouts = [];
-                    },
+                    onComplete: () => this._park(),
                 });
 
-            if (this._shadow) {
+            if (this._mode !== 'fan' && this._settings.shadowEnabled) {
                 animateSpring(this._shadow, { opacity: this._shadow.opacity }, { opacity: 0 },
                     { duration: 280, speed, preset: SPRING.SOFT });
             }
-            if (this._blurEffect) {
+            if (this._mode !== 'fan') {
                 animateSpring(this._blurEffect, { radius: this._blurEffect.radius }, { radius: 0 },
                     { duration: 280, speed, preset: SPRING.SOFT, actor: this._panel });
             }
         };
 
-        if (this._items.length === 0) {
+        if (!items.length) {
             finishClose();
             return;
         }
 
-        const timeoutIds = animateStagger(this._animatedActors(), actor => ({
+        this._cancelStagger = animateStagger(items, actor => ({
             from: { opacity: actor.opacity, scale_x: actor.scale_x, scale_y: actor.scale_y, translation_y: actor.translation_y },
             to: { opacity: 0, scale_x: 0.85, scale_y: 0.85, translation_y: 8 },
         }), {
             baseDelay: itemDelay, duration: 160, speed, preset: SPRING.SOFT,
             reverse: true, onAllComplete: finishClose,
         });
-        this._timeouts.push(...timeoutIds);
+    }
+
+    _stopAnimations() {
+        this._cancelStagger?.();
+        this._cancelStagger = null;
+        cancelSpring(this._panel);
+        cancelSpring(this._shadow);
+        cancelSpring(this._blurEffect);
+    }
+
+    _park() {
+        this._stopAnimations();
+        // A transparent panel is still a pick target. Untrack it as well:
+        // trackFullscreen would show it again on the next overview change.
+        this._panel.hide();
+        this._shadow.hide();
+        // Keep them parented so Shell shutdown destroys the whole tree.
+        Main.layoutManager.untrackChrome(this._panel);
+        Main.layoutManager.untrackChrome(this._shadow);
+        // The viewport can move between open, close and the next open.
+        // Restore every touched row, including ones now offscreen.
+        for (const item of this._staggered)
+            item.set({ opacity: 255, scale_x: 1, scale_y: 1, translation_y: 0 });
+        this._staggered.clear();
+        this._shadow.opacity = 0;
+        this._panel.set({ scale_x: 0.05, scale_y: 0.05, opacity: 0 });
+        this._phase = 'closed';
     }
 
     /** Immediate, non-animated teardown — used when the extension is disabled. */
     forceClose() {
-        this.destroyStack(); // also releases input and disables parallax
-        this._isOpen = false;
-        this._isAnimating = false;
+        this.destroyStack();
+        this._phase = 'closed';
     }
 
     // -- geometry --------------------------------------------------------
 
-    /**
-     * The view actually drawn. Fan degrades to Grid once a folder holds
-     * more items than can fan up the screen — macOS does the same rather
-     * than running the column off the top edge.
-     */
-    _resolveMode(entryCount) {
+    _resolveMode() {
         const mode = this._settings.displayMode;
         if (mode !== 'fan')
             return mode;
@@ -510,9 +520,6 @@ export class Stack {
 
         this._panel.set({ scale_x: 0.05, scale_y: 0.05, opacity: 0 });
 
-        Main.layoutManager.addChrome(this._shadow, { trackFullscreen: true });
-        Main.layoutManager.addChrome(this._panel, { trackFullscreen: true });
-
         this._built = true;
     }
 
@@ -653,28 +660,23 @@ export class Stack {
             this._itemsMode = mode;
         }
 
-        const stillWanted = new Set(entries.map(e => e.uri));
-        const alreadyPresent = new Set(this._entries.map(e => e.uri));
-
-        this._items = this._items.filter(item => {
-            if (stillWanted.has(item._entryUri))
-                return true;
-            cancelSpring(item);
-            item.destroy();
-            return false;
+        const previous = new Map(this._entries.map((entry, i) => [entry.uri, {
+            entry, item: this._items[i],
+        }]));
+        this._items = entries.map(entry => {
+            const old = previous.get(entry.uri);
+            if (old && sameEntry(old.entry, entry)) {
+                previous.delete(entry.uri);
+                return old.item;
+            }
+            const item = this._createItemActor(entry);
+            item.set_pivot_point(0.5, 0.5);
+            this._gridWidget.add_child(item);
+            return item;
         });
 
-        for (const entry of entries) {
-            if (!alreadyPresent.has(entry.uri)) {
-                const item = this._createItemActor(entry);
-                item.set_pivot_point(0.5, 0.5);
-                this._gridWidget.add_child(item);
-                this._items.push(item);
-            }
-        }
-
-        const order = new Map(entries.map((entry, index) => [entry.uri, index]));
-        this._items.sort((a, b) => order.get(a._entryUri) - order.get(b._entryUri));
+        for (const { item } of previous.values())
+            item.destroy();
 
         this._entries = entries;
     }
@@ -750,7 +752,6 @@ export class Stack {
             reactive: true,
             height: LIST_ROW_HEIGHT,
         });
-        button._entryUri = entry.uri;
 
         const box = new St.BoxLayout({
             orientation: Clutter.Orientation.HORIZONTAL,
@@ -797,7 +798,6 @@ export class Stack {
             reactive: true,
             height: FAN_ROW_HEIGHT,
         });
-        button._entryUri = entry.uri;
 
         const box = new St.BoxLayout({
             orientation: Clutter.Orientation.HORIZONTAL,
@@ -922,7 +922,6 @@ export class Stack {
             width: ITEM_WIDTH,
             height: ITEM_HEIGHT,
         });
-        button._entryUri = entry.uri;
 
         const box = new St.BoxLayout({
             orientation: Clutter.Orientation.VERTICAL,
@@ -1102,25 +1101,34 @@ export class Stack {
             { duration: 520, speed, preset: SPRING.SOFT });
     }
 
-    /** Items plus, in fan mode, the "Open in Finder" cap. */
+    // Bound stagger timers to the viewport. Offscreen rows are ready to
+    // scroll into view immediately, even with thousands of files.
     _animatedActors() {
-        return this._mode === 'fan' && this._finderButton
-            ? [...this._items, this._finderButton]
-            : this._items;
+        if (this._mode === 'fan')
+            return [...this._items, this._finderButton];
+
+        const grid = this._mode === 'grid';
+        const columns = grid ? this._geometry.columns : 1;
+        const rowHeight = grid ? ITEM_HEIGHT : LIST_ROW_HEIGHT;
+        const top = this._scrollView.vadjustment.value - (grid ? PANEL_MARGIN : LIST_MARGIN);
+        const first = Math.max(0, Math.floor(top / rowHeight));
+        const end = Math.ceil((top + this._geometry.height) / rowHeight);
+        return this._items.slice(first * columns, end * columns);
     }
 
     animateItems() {
         const speed = this._settings.animationSpeed;
         const delay = this._settings.staggerDelay;
-
-        for (const item of this._animatedActors())
-            item.set({ opacity: 0, scale_x: 0.85, scale_y: 0.85, translation_y: 12 });
-
-        const timeoutIds = animateStagger(this._animatedActors(), () => ({
-            from: { opacity: 0, scale_x: 0.85, scale_y: 0.85, translation_y: 12 },
-            to: { opacity: 255, scale_x: 1, scale_y: 1, translation_y: 0 },
-        }), { baseDelay: delay, duration: 260, speed, preset: SPRING.ITEM });
-        this._timeouts.push(...timeoutIds);
+        const actors = this._animatedActors();
+        const from = { opacity: 0, scale_x: 0.85, scale_y: 0.85, translation_y: 12 };
+        const to = { opacity: 255, scale_x: 1, scale_y: 1, translation_y: 0 };
+        for (const item of actors) {
+            this._staggered.add(item);
+            item.set(from);
+        }
+        this._gridWidget.opacity = 255;
+        this._cancelStagger = animateStagger(actors, () => ({ from, to }),
+            { baseDelay: delay, duration: 260, speed, preset: SPRING.ITEM });
     }
 
     // -- input handling --------------------------------------------------
@@ -1165,25 +1173,10 @@ export class Stack {
     destroyStack() {
         this._releaseInput();
 
-        // Looked up before removing, rather than removing inside a
-        // try/catch: an already-fired stagger timeout has self-removed, and
-        // g_source_remove() on a stale id *logs* "Source ID N was not found
-        // when attempting to remove it" as a GLib-CRITICAL and returns
-        // false — it never throws, so the catch below caught nothing and
-        // every close-while-animating spewed one critical per item.
-        const context = GLib.MainContext.default();
-        for (const id of this._timeouts) {
-            const source = context.find_source_by_id(id);
-            if (source && !source.is_destroyed())
-                source.destroy();
-        }
-        this._timeouts = [];
-
-        cancelSpring(this._panel);
-        cancelSpring(this._shadow);
-        cancelSpring(this._blurEffect);
-        for (const item of this._items)
-            cancelSpring(item);
+        this._listing?.cancel();
+        this._listing = null;
+        this._stopAnimations();
+        this._staggered.clear();
 
         this._panel?.destroy();
         this._shadow?.destroy();
@@ -1226,6 +1219,8 @@ export class StackManager {
         this._settingsChangedId = this._settings.connectChanged((_s, key) => {
             if (key === 'stacks')
                 this._pruneRemoved();
+            else if (key === 'appearance')
+                this._appearance.refresh();
         });
     }
 
@@ -1236,7 +1231,7 @@ export class StackManager {
             this._stacks.set(config.id, stack);
         }
 
-        if (this._active && this._active !== stack && this._active.isOpen)
+        if (this._active && this._active !== stack)
             this._active.closeStack();
 
         stack.openStack(iconActor);
@@ -1244,9 +1239,9 @@ export class StackManager {
     }
 
     _pruneRemoved() {
-        const validIds = new Set(this._settings.getStacks().map(s => s.id));
+        const paths = new Map(this._settings.getStacks().map(s => [s.id, s.path]));
         for (const [id, stack] of this._stacks) {
-            if (validIds.has(id))
+            if (paths.get(id) === stack.config.path)
                 continue;
             stack.forceClose();
             this._stacks.delete(id);

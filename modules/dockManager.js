@@ -83,12 +83,9 @@ const TOOLTIP_GAP = 10; // gap between an icon's top and its tooltip
 const MAGNIFY_TAU = 55;
 const MAGNIFY_SCALE_EPSILON = 0.002; // "close enough to rest" for scale
 const MAGNIFY_PIXEL_EPSILON = 0.05;  // ...and for translation/width, in px
-// How many settled frames the ticker keeps running for before shutting
-// itself down. Without this grace period a slow pointer sweep — where
-// each frame's target is close enough to the last that everything is
-// already "settled" — would stop and restart the ticker on every single
-// mouse report, which is most of the churn this design exists to avoid.
-const MAGNIFY_IDLE_FRAMES = 30;
+// Allow a couple of allocations to settle after the last width change.
+// Keep the timeline for reuse instead of ticking for 30 idle frames.
+const MAGNIFY_IDLE_FRAMES = 3;
 // Shortest gap between two geometry repairs, in microseconds — see
 // _verifyDockGeometry().
 const GEOMETRY_FIX_COOLDOWN = 250000;
@@ -457,8 +454,8 @@ export class DockManager {
      * Two-part fix: (1) the strut only starts reserving space once the
      * overview is genuinely hidden, so every startup frame keeps a
      * full-height wallpaper and there is nothing black to freeze on; and
-     * (2) a watchdog (see _scheduleOverviewWatchdog) issues that same
-     * Main.overview.hide() itself, in case the wedge happens anyway.
+     * (2) a watchdog checks for a missing completion after the hide
+     * transition has stopped.
      */
     _settleStrut() {
         if (this._strutSettled)
@@ -467,40 +464,19 @@ export class DockManager {
         this._updateStrutTracking();
     }
 
-    /**
-     * Unwedges a stuck overview hide. Predicate: `visible` with
-     * `visibleTarget === false` means a hide was requested and never
-     * finished — a user-opened overview has visibleTarget true and is left
-     * strictly alone (the explicit `=== false` also keeps this a no-op if
-     * a future shell drops the getter). A healthy hide lasts ~300ms; these
-     * checks run 1s+ after startup-complete, so matching the predicate
-     * then means the transition is dead, not merely slow.
-     *
-     * `hide()` (see overview.js) early-returns unless `_shown` is still
-     * true, so it only repairs the case where the hide request itself got
-     * lost. The wedge this guards against is the other case: hide() ran,
-     * `_shown` went false, `_animateNotVisible()` started
-     * `animateFromOverview()`, and that ease's completion callback never
-     * fired — leaving `_visible` stuck true with the cover pane up and the
-     * workspace clones frozen at work-area size. `_hideDone()` is exactly
-     * that dropped callback (resets `_visible`/`_animationInProgress`,
-     * hides overviewGroup, re-syncs the grab), so calling it finishes the
-     * shell's own transition rather than improvising a new teardown.
-     * The last check also force-settles the strut: whatever happened to
-     * the overview, the dock must eventually reserve its space or
-     * maximized windows would cover it for the rest of the session.
-     */
+    // Recover only a stalled startup hide. A normal hide can *start*
+    // just before any watchdog tick. Its value transition already owns
+    // _hideDone(), and completing it twice breaks the Shell state machine.
     _scheduleOverviewWatchdog() {
         for (const delay of [1000, 3000, 8000]) {
             const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
                 this._watchdogIds = this._watchdogIds.filter(other => other !== id);
                 const overview = Main.overview;
-                if (overview.visible && overview.visibleTarget === false) {
-                    if (overview._shown)
-                        overview.hide();
-                    else if (typeof overview._hideDone === 'function')
-                        overview._hideDone();
-                }
+                const adjustment = overview._overview?.controls?._stateAdjustment;
+                if (!this._strutSettled && overview.closing && !overview._shown &&
+                    adjustment?.get_transition?.('value') === null)
+                    overview._hideDone?.();
+
                 if (delay === 8000)
                     this._settleStrut();
                 return GLib.SOURCE_REMOVE;
@@ -871,6 +847,8 @@ export class DockManager {
     _effectiveIconSize() {
         const preferred = this._settings.dockIconSize;
         const monitorIndex = Main.layoutManager.primaryIndex;
+        if (!Main.layoutManager.monitors[monitorIndex])
+            return preferred;
         const workArea = Main.layoutManager.getWorkAreaForMonitor(monitorIndex);
         if (!workArea)
             return preferred;
@@ -983,20 +961,10 @@ export class DockManager {
      * immune to when a texture happens to finish loading.
      */
     _naturalRowWidth(metrics) {
-        const widths = [metrics.iconSize]; // show-apps launcher
-        for (let i = 0; i < this._appIcons.size; i++)
-            widths.push(metrics.iconSize);
-        if (this._sepRunning?.visible)
-            widths.push(SEPARATOR_TOTAL_WIDTH);
-        if (this._sepTrailing?.visible)
-            widths.push(SEPARATOR_TOTAL_WIDTH);
-        for (let i = 0; i < this._stackIcons.size; i++)
-            widths.push(metrics.iconSize);
-        widths.push(metrics.iconSize); // trash
-
-        const content = widths.reduce((total, width) => total + width, 0);
-        const gaps = metrics.spacing * Math.max(0, widths.length - 1);
-        return content + gaps + metrics.spacing * 2; // + the row's end padding
+        const icons = 2 + this._appIcons.size + this._stackIcons.size; // launcher and trash
+        const separators = (this._sepRunning?.visible ? 1 : 0) + (this._sepTrailing?.visible ? 1 : 0);
+        const content = icons * metrics.iconSize + separators * SEPARATOR_TOTAL_WIDTH;
+        return content + metrics.spacing * (icons + separators + 1); // gaps + both ends
     }
 
     _layoutDock() {
@@ -1101,6 +1069,8 @@ export class DockManager {
 
         this._dockActor.set_position(Math.round(x), Math.round(y));
         this._dockActor.set_size(Math.round(width), Math.round(height));
+        if (this._magnifyPointerX !== null)
+            this._startMagnifyTicker();
 
         // With autohide disabled there is no legitimate vertical transform
         // on the bar. Reset it on every real layout as well as in the
@@ -1472,6 +1442,11 @@ export class DockManager {
             this._disableMagnification();
             this._enableMagnification();
             break;
+        case 'dock-magnification-amount':
+        case 'dock-magnification-range':
+            if (this._magnifyPointerX !== null)
+                this._startMagnifyTicker();
+            break;
         case 'blur-intensity':
             // Same class of gap as the dock-* keys above: the dock reads
             // this once at build time, so without a listener the slider
@@ -1750,7 +1725,6 @@ export class DockManager {
         this._magnifyMotionId = this._iconBox.connect('motion-event', (_actor, event) => {
             const [stageX] = event.get_coords();
             this._magnifyPointerX = stageX;
-            this._magnifySettledFrames = 0;
             this._startMagnifyTicker();
             return Clutter.EVENT_PROPAGATE;
         });
@@ -1772,7 +1746,7 @@ export class DockManager {
         // Turning magnification off mid-hover would otherwise freeze
         // every icon at whatever scale/offset it had reached, with
         // nothing left listening to ever put them back.
-        if (this._iconBox)
+        if (this._iconBox && (this._magnifyPointerX !== null || this._tearingDown))
             this._resetMagnification();
     }
 
@@ -1814,23 +1788,22 @@ export class DockManager {
     // repeat_count -1 makes it a plain "tick me every frame" clock; the
     // nominal duration is never read, get_delta() is.
     _startMagnifyTicker() {
-        if (this._magnifyTicker || !this._iconBox || this._tearingDown)
+        if (!this._iconBox || this._tearingDown || this._chromeGone)
             return;
-
-        const ticker = Clutter.Timeline.new_for_actor(this._iconBox, 1000);
-        ticker.set_repeat_count(-1);
-        ticker.connect('new-frame', () => {
-            if (this._stepMagnification(ticker.get_delta()))
-                this._magnifySettledFrames = 0;
-            else
-                this._magnifySettledFrames += 1;
-
-            if (this._magnifySettledFrames >= MAGNIFY_IDLE_FRAMES)
-                this._stopMagnifyTicker();
-        });
         this._magnifySettledFrames = 0;
-        this._magnifyTicker = ticker;
-        ticker.start();
+        if (!this._magnifyTicker) {
+            const ticker = Clutter.Timeline.new_for_actor(this._iconBox, 1000);
+            ticker.set_repeat_count(-1);
+            ticker.connect('new-frame', () => {
+                if (this._stepMagnification(ticker.get_delta()))
+                    this._magnifySettledFrames = 0;
+                else if (++this._magnifySettledFrames >= MAGNIFY_IDLE_FRAMES)
+                    ticker.stop();
+            });
+            this._magnifyTicker = ticker;
+        }
+        if (!this._magnifyTicker.is_playing())
+            this._magnifyTicker.start();
     }
 
     _stopMagnifyTicker() {
@@ -1851,6 +1824,13 @@ export class DockManager {
      * the exact same follow code instead of a separate spring.
      */
     _magnificationTargets(icons) {
+        const pointerX = this._magnifyPointerX;
+        if (pointerX === null) {
+            // Returning to rest needs neither stage transforms nor sorting.
+            const entries = icons.map(icon => ({ icon, scale: 1, translation: 0 }));
+            return { entries, totalExtra: 0 };
+        }
+
         // Every icon's distance is measured from its RESTING centre, not
         // its current on-screen one. getActorGeometry() reports the
         // transformed position, which already includes the
@@ -1876,15 +1856,6 @@ export class DockManager {
             })
             .sort((a, b) => a.restingCenterX - b.restingCenterX);
 
-        const pointerX = this._magnifyPointerX;
-        if (pointerX === null) {
-            for (const entry of entries) {
-                entry.scale = 1;
-                entry.translation = 0;
-            }
-            return { entries, totalExtra: 0 };
-        }
-
         const amount = this._settings.dockMagnificationAmount;
         const range = this._settings.dockMagnificationRange;
         for (const entry of entries) {
@@ -1904,18 +1875,14 @@ export class DockManager {
         // transform, so it survives the BoxLayout relayout that would
         // otherwise fight a plain set_position() the way it already did
         // once in this codebase's grid/fan/stack item layout).
-        let cumulativeExtra = 0;
-        const extraBefore = [];
+        let totalExtra = 0;
         for (const entry of entries) {
-            extraBefore.push(cumulativeExtra);
-            cumulativeExtra += entry.icon.width * (entry.scale - 1);
+            const extra = entry.icon.width * (entry.scale - 1);
+            entry.translation = totalExtra + extra / 2;
+            totalExtra += extra;
         }
-        const totalExtra = cumulativeExtra;
-        entries.forEach((entry, i) => {
-            const extraOfSelf = entry.icon.width * (entry.scale - 1);
-            const extraAfter = totalExtra - extraBefore[i] - extraOfSelf;
-            entry.translation = 0.5 * (extraBefore[i] - extraAfter);
-        });
+        for (const entry of entries)
+            entry.translation -= totalExtra / 2;
 
         return { entries, totalExtra };
     }
@@ -1930,7 +1897,7 @@ export class DockManager {
      * or 165Hz and it does not degrade if a frame is dropped.
      */
     _stepMagnification(deltaMs) {
-        if (this._tearingDown || !this._dockActor || !this._iconBox)
+        if (this._tearingDown || this._chromeGone || !this._dockActor || !this._iconBox)
             return false;
 
         const icons = this._magnifiableIcons();
@@ -1947,9 +1914,10 @@ export class DockManager {
         let moving = false;
 
         for (const { icon, scale, translation } of entries) {
-            let nextScale = icon.scale_x + (scale - icon.scale_x) * blend;
-            let nextTranslation =
-                icon.translation_x + (translation - icon.translation_x) * blend;
+            const currentScale = icon.scale_x;
+            const currentTranslation = icon.translation_x;
+            let nextScale = currentScale + (scale - currentScale) * blend;
+            let nextTranslation = currentTranslation + (translation - currentTranslation) * blend;
 
             // Snap the last sliver instead of approaching it forever: an
             // exponential never actually arrives, and a ticker that never
@@ -1964,6 +1932,8 @@ export class DockManager {
             else
                 moving = true;
 
+            if (currentScale === nextScale && currentTranslation === nextTranslation)
+                continue;
             icon.set({
                 scale_x: nextScale,
                 scale_y: nextScale,

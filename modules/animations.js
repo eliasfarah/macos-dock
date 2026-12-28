@@ -190,8 +190,7 @@ export function cancelSpring(target, id = null) {
  * Runs `buildProps(actor, index)` -> { from, to } on each actor in
  * `actors`, starting each one's spring animation `baseDelay`ms after
  * the previous (the "stagger" effect used when items appear/disappear).
- * Returns the GLib timeout source ids, so callers can cancel pending
- * (not yet started) animations on teardown.
+ * Returns a function that cancels both delayed and running springs.
  */
 export function animateStagger(actors, buildProps, options = {}) {
     const {
@@ -207,15 +206,16 @@ export function animateStagger(actors, buildProps, options = {}) {
     if (order.length === 0) {
         if (onAllComplete)
             onAllComplete();
-        return [];
+        return null;
     }
 
     let remaining = order.length;
-    const timeoutIds = [];
+    const pending = new Set();
 
     order.forEach((actor, index) => {
         const delay = Math.round((index * baseDelay) / Math.max(0.01, speed));
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+            pending.delete(id);
             const { from, to } = buildProps(actor, index);
             animateSpring(actor, from, to, {
                 duration, speed, preset,
@@ -227,8 +227,14 @@ export function animateStagger(actors, buildProps, options = {}) {
             });
             return GLib.SOURCE_REMOVE;
         });
-        timeoutIds.push(id);
+        pending.add(id);
     });
 
-    return timeoutIds;
+    return () => {
+        for (const id of pending)
+            GLib.Source.remove(id);
+        pending.clear();
+        for (const actor of order)
+            cancelSpring(actor, 'default');
+    };
 }
