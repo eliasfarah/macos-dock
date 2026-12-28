@@ -746,7 +746,8 @@ export class DockManager {
             if (this._isOnIcon(event.get_source()))
                 return Clutter.EVENT_PROPAGATE;
             if (this._clearRecentsItem)
-                this._clearRecentsItem.visible = this._recents.ids.length > 0;
+                this._clearRecentsItem.visible = this._recents.ids.length > 0 ||
+                    this._recents.suppressedSlots > 0;
             this._contextMenu.toggle();
             return Clutter.EVENT_STOP;
         });
@@ -1326,9 +1327,12 @@ export class DockManager {
         this._objectSignals.push(
             { object: this._favorites, id: this._favorites.connect('changed', () => this._onFavoritesChanged()) },
             { object: this._appSystem, id: this._appSystem.connect('installed-changed', () => this._queueRedisplay()) },
-            // Launches and quits both surface here, and quits are what fill
-            // the recents queue — see _recordRecentApps().
-            { object: this._appSystem, id: this._appSystem.connect('app-state-changed', () => this._queueRedisplay()) },
+            // Coalesce painting only. Two launches before the next idle
+            // can evict and then re-admit an app in a different slot.
+            { object: this._appSystem, id: this._appSystem.connect('app-state-changed', () => {
+                this._recordRecentApps();
+                this._queueRedisplay();
+            }) },
         );
         this._settingsChangedId = this._settings.connectChanged((_s, key) => this._onSettingChanged(key));
         this._connectLayoutStability();

@@ -140,7 +140,7 @@ export class RecentApps {
      * @param {object} ports.storage   getIds/setIds/getSuppressed/setSuppressed
      * @param {Function} ports.isPinned   (appId) => boolean
      * @param {Function} ports.appExists  (appId) => boolean — still installed
-     * @param {Function} ports.limit      () => how many closed entries to show
+     * @param {Function} ports.limit      () => row size, with running apps taking priority
      */
     constructor({ storage, isPinned, appExists, limit }) {
         this._storage = storage;
@@ -170,6 +170,9 @@ export class RecentApps {
         // Last thing written, to keep redundant GSettings writes out of the
         // redisplay path.
         this._stored = [];
+        // While history is disabled, keep new launches in a temporary
+        // tail so they cannot reorder the saved list.
+        this._pausedArrivals = [];
     }
 
     /** The remembered entries, in the order they are drawn. */
@@ -234,9 +237,10 @@ export class RecentApps {
      * wearing a running dot.
      */
     seedRunning(runningIds) {
+        this.dropPinned();
         const wasVisible = new Set(this.visibleIds());
         this._running = new Set(runningIds);
-        this._adopt(runningIds, wasVisible);
+        this._adopt(this._running, wasVisible);
     }
 
     /**
@@ -286,11 +290,15 @@ export class RecentApps {
         const closedBudget = Math.max(0, windowSize - runningVisible.length);
         const kept = new Set(closed.slice(Math.max(0, closed.length - closedBudget)));
 
-        return this._order.filter(id => {
+        const row = this._order.filter(id => {
             if (this._isPinned(id))
                 return false;
             return this._running.has(id) || kept.has(id);
         });
+        if (!this._pausedArrivals.length)
+            return row;
+        return row.filter(id => !this._pausedArrivals.includes(id))
+            .concat(this._pausedArrivals.filter(id => row.includes(id)));
     }
 
     /**
@@ -322,6 +330,13 @@ export class RecentApps {
         // Every running app that has no slot yet, not merely the ones that
         // launched since the last call: an app unpinned while it is running
         // arrives here the same way, and also needs one.
+        this._pausedArrivals = this._pausedArrivals.filter(id => nowRunning.has(id));
+        if (this._limit() > 0) {
+            // Keep the relative order of apps still open when re-enabled.
+            for (const id of this._pausedArrivals)
+                this._promote(id);
+            this._pausedArrivals = [];
+        }
         this._adopt(next, wasVisible);
         for (const id of quit)
             this._retire(id);
@@ -343,8 +358,8 @@ export class RecentApps {
      *
      * Removing a closed app also claims one suppressed slot, so the vacated
      * spot stays empty rather than being immediately refilled by the
-     * next-oldest app in the memory. Quitting an app the memory was not
-     * already holding is what releases it again (see _retire).
+     * next-oldest app in the memory. The next fresh arrival fills the
+     * vacancy immediately (see _adopt).
      */
     forget(appId) {
         const visibleBefore = this.visibleIds();
@@ -380,6 +395,7 @@ export class RecentApps {
      * @returns {boolean} whether anything was evicted
      */
     dropPinned() {
+        this._pausedArrivals = this._pausedArrivals.filter(id => !this._isPinned(id));
         const before = this._order;
         this._order = this._order.filter(id => !this._isPinned(id));
         for (const id of before) {
@@ -430,7 +446,18 @@ export class RecentApps {
         for (const id of ids) {
             if (this._isPinned(id) || wasVisible.has(id))
                 continue;
+            if (this._limit() <= 0) {
+                if (!this._order.includes(id))
+                    this._order.push(id);
+                this._pausedArrivals.push(id);
+                continue;
+            }
+
             this._promote(id);
+            // A visible relaunch never gets here. A hidden recent does,
+            // and fills a gap just like an app we have never seen.
+            if (isPersistentAppId(id) && this._appExists(id))
+                this._setSuppressed(this._suppressed - 1);
         }
     }
 
@@ -462,13 +489,7 @@ export class RecentApps {
             return;
         }
 
-        if (!alreadyRemembered) {
-            // Quitting an app the memory was not already holding is the one
-            // thing allowed to reclaim a slot that "Remove from Dock"
-            // suppressed — see forget().
-            this._remembered.add(appId);
-            this._setSuppressed(this._suppressed - 1);
-        }
+        this._remembered.add(appId);
         this._enforceMemoryCap();
     }
 

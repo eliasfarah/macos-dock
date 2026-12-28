@@ -446,6 +446,27 @@ test('turning the section off does not erase the history it was showing', () => 
     assertEqual(session.row, [SPOTIFY], 'Discord never earned a slot');
 });
 
+test('disabled history preserves saved order while running icons follow launch order', () => {
+    const stored = [SPOTIFY, DISCORD, CALC, EDITOR];
+    const world = new World({ stored, limit: 0 });
+    const session = new Session(world.started()).open(FILES, CALC, SPOTIFY);
+    assertEqual(session.row, [FILES, CALC, SPOTIFY]);
+    session.quit(CALC, FILES, SPOTIFY);
+    assertEqual(world.writes, 0);
+    world.limit = 3;
+    assertEqual(session.row, [DISCORD, CALC, EDITOR]);
+});
+
+test('re-enabling history keeps running icons in their current order', () => {
+    const world = new World({ stored: [SPOTIFY, CALC], limit: 0 });
+    const session = new Session(world.started()).open(CALC, SPOTIFY);
+    world.limit = 3;
+    session.recents.syncRunning([SPOTIFY, CALC]);
+    assertEqual(session.row, [CALC, SPOTIFY]);
+    session.quit(CALC, SPOTIFY);
+    assertEqual(session.row, [CALC, SPOTIFY]);
+});
+
 // -- removal --------------------------------------------------------------
 
 print('removal');
@@ -462,17 +483,42 @@ test('forgetting an app drops it and leaves the slot empty', () => {
     assertEqual(session.recents.suppressedSlots, 1, 'one slot stays empty');
 });
 
-test('closing another app reclaims a suppressed slot', () => {
+test('opening another app immediately reclaims a suppressed slot', () => {
     const world = new World();
     const session = new Session(world.started()).open(SPOTIFY, DISCORD, CALC);
     session.quit(SPOTIFY, DISCORD, CALC);
     session.recents.forget(DISCORD);
     assertEqual(session.row.length, 2, 'suppressed down to two');
 
-    session.open(EDITOR).quit(EDITOR);
-
-    assertEqual(session.row, [SPOTIFY, CALC, EDITOR], 'back to three');
+    session.open(EDITOR);
+    assertEqual(session.row, [SPOTIFY, CALC, EDITOR], 'no temporary eviction');
+    session.quit(EDITOR);
+    assertEqual(session.row, [SPOTIFY, CALC, EDITOR], 'unchanged on quit');
     assertEqual(session.recents.suppressedSlots, 0);
+});
+
+test('only a fresh arrival fills a gap, including an aged-out recent', () => {
+    const world = new World({ stored: [SPOTIFY, DISCORD, CALC, EDITOR] });
+    const session = new Session(world.started());
+    session.recents.forget(CALC);
+    session.open(DISCORD).quit(DISCORD);
+    assertEqual(session.row, [DISCORD, EDITOR]);
+    assertEqual(world.suppressed, 1);
+    session.open(SPOTIFY);
+    assertEqual(session.row, [DISCORD, EDITOR, SPOTIFY]);
+    session.quit(SPOTIFY);
+    assertEqual(world.suppressed, 0);
+    assertEqual(world.started().visibleIds(), session.row);
+});
+
+test('one new app fills only one of two gaps, even after quitting', () => {
+    const world = new World({ stored: [SPOTIFY, DISCORD, CALC, EDITOR] });
+    const session = new Session(world.started());
+    session.recents.forget(CALC);
+    session.recents.forget(EDITOR);
+    session.open(FILES).quit(FILES);
+    assertEqual(world.suppressed, 1);
+    assertEqual(session.row, [DISCORD, FILES]);
 });
 
 test('forgetting something that is not shown costs no slot', () => {
@@ -596,6 +642,10 @@ test('a pinned app is filtered even if an old queue still names it', () => {
     const recents = world.started();
 
     assertEqual(recents.visibleIds(), [DISCORD]);
+    assertEqual(world.stored, [DISCORD]);
+    world.pinned.clear();
+    recents.dropPinned();
+    assertEqual(recents.visibleIds(), [DISCORD], 'unpinning cannot revive the stale entry');
 });
 
 // -- restart --------------------------------------------------------------
