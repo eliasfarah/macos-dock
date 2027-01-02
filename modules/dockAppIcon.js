@@ -17,7 +17,7 @@ import * as AppDisplay from 'resource:///org/gnome/shell/ui/appDisplay.js';
 import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import { animateSpring, SPRING } from './animations.js';
+import { animateSpring, cancelSpring, SPRING } from './animations.js';
 import { openWithApp } from './utils.js';
 
 // macOS' launch bounce lifts the icon by roughly a third of its own
@@ -36,7 +36,7 @@ const LAUNCH_BOUNCE_COUNT = 3;
 
 export const DockAppIcon = GObject.registerClass(
 class DockAppIcon extends AppDisplay.AppIcon {
-    _init(app) {
+    _init(app, settings) {
         super._init(app, {
             setSizeManually: true,
             showLabel: false,
@@ -55,6 +55,9 @@ class DockAppIcon extends AppDisplay.AppIcon {
         // 'overview-tile' rule other GNOME UI still relies on.
         this.add_style_class_name('macos-dock-app-icon');
 
+        this._settings = settings;
+        this._badge = null;
+        this._badgeCount = -1;
         this._launchBouncing = false;
         // Filled in by DockManager. `removeAction` is what backs the
         // "Remove from Dock" item on icons that are only present because the
@@ -114,52 +117,95 @@ class DockAppIcon extends AppDisplay.AppIcon {
         return result;
     }
 
-    /**
-     * A real 0..1 progress bar across the icon's foot, the way the macOS
-     * Dock draws one for an app that reports progress. Driven by the
-     * `com.canonical.Unity.LauncherEntry` D-Bus protocol (see
-     * modules/launcherEntry.js) — the standard, app-published channel on
-     * this desktop, and the only one that carries a genuine total. Pass a
-     * negative value to hide it.
-     */
+    setIconSize(size) {
+        this.icon.setIconSize(size);
+        if (this._badge)
+            this._sizeBadge(size);
+        if (this._progressTrack)
+            this._sizeProgress(size);
+    }
+
+    // Use AppIcon's layered container, just like the running dot. Adding a
+    // second child directly to the button bypasses its single-child layout.
+    setCount(count = -1) {
+        if (this._badgeCount === count)
+            return;
+        this._badgeCount = count;
+        if (count <= 0) {
+            this._badge?.hide();
+            return;
+        }
+        if (!this._badge) {
+            this._badge = new St.Label({
+                style_class: 'macos-dock-count',
+                x_expand: true, y_expand: true,
+                x_align: Clutter.ActorAlign.END,
+                y_align: Clutter.ActorAlign.START,
+            });
+            this._iconContainer.add_child(this._badge);
+            this._sizeBadge(this.icon.iconSize);
+        }
+        const text = count > 99 ? '99+' : String(count);
+        if (this._badge.text !== text)
+            this._badge.text = text;
+        this._badge.show();
+    }
+
+    _sizeBadge(size) {
+        const font = Math.max(7, Math.round(size * 0.24));
+        const diameter = Math.round(font * 1.55);
+        const pad = Math.round(font * 0.2);
+        this._badge.set_style(`font-size: ${font}px; min-width: ${diameter - 2 * pad}px;` +
+            ` padding: 0 ${pad}px; border-radius: ${diameter}px;`);
+        this._badge.translation_y = -pad;
+        this._badge.translation_x = pad;
+    }
+
     setProgress(fraction) {
         if (fraction === this._progress)
             return;
         this._progress = fraction;
-
         if (fraction < 0) {
             this._progressTrack?.hide();
             return;
         }
 
         if (!this._progressTrack) {
-            // Built lazily: the overwhelming majority of dock icons never
-            // report progress, and an always-present pair of hidden actors
-            // on each of them is pure allocation for nothing.
             this._progressTrack = new St.Widget({
                 style_class: 'macos-dock-progress-track',
                 layout_manager: new Clutter.BinLayout(),
+                x_expand: true, y_expand: true,
+                x_align: Clutter.ActorAlign.CENTER,
+                y_align: Clutter.ActorAlign.END,
             });
             this._progressFill = new St.Widget({
                 style_class: 'macos-dock-progress-fill',
+                x_expand: true, y_expand: true,
                 x_align: Clutter.ActorAlign.START,
                 y_align: Clutter.ActorAlign.FILL,
             });
             this._progressTrack.add_child(this._progressFill);
-            this.add_child(this._progressTrack);
+            this._iconContainer.add_child(this._progressTrack);
+            this._sizeProgress(this.icon.iconSize);
+        } else {
+            this._updateFill();
         }
+        this._progressTrack.show();
+    }
 
-        const size = this.icon?.iconSize ?? 48;
+    _sizeProgress(size) {
         const width = Math.round(size * 0.86);
         const height = Math.max(4, Math.round(size * 0.13));
         this._progressTrack.set_size(width, height);
-        this._progressTrack.set_position(
-            Math.round((this.width - width) / 2), Math.round(this.height - height));
-        this._progressFill.set_width(
-            Math.max(1, Math.round((width - 2) * Math.min(1, Math.max(0, fraction)))));
-        this._progressFill.set_position(1, 1);
-        this._progressFill.set_height(Math.max(1, height - 2));
-        this._progressTrack.show();
+        this._progressWidth = width - 2;
+        this._updateFill();
+    }
+
+    _updateFill() {
+        const width = Math.round(this._progressWidth * this._progress);
+        this._progressFill.visible = width > 0;
+        if (width > 0)
+            this._progressFill.set_width(width);
     }
 
     /**
@@ -190,16 +236,27 @@ class DockAppIcon extends AppDisplay.AppIcon {
         this.remove_style_class_name('macos-dock-drop-target');
     }
 
+    animateLaunch() {
+        if (this._settings.dockAnimateLaunch)
+            super.animateLaunch();
+    }
+
+    stopLaunchBounce() {
+        if (!this._launchBouncing)
+            return;
+        this._launchBouncing = false;
+        cancelSpring(this, 'bounce');
+        this.translation_y = 0;
+    }
+
     _onStateChanged() {
         this.syncRunningIndicator();
         if (this.app.state === Shell.AppState.STARTING)
             this._startLaunchBounce();
-        else
-            this._launchBouncing = false;
     }
 
     _startLaunchBounce() {
-        if (this._launchBouncing)
+        if (this._launchBouncing || !this._settings.dockAnimateLaunch)
             return;
         this._launchBouncing = true;
 
@@ -208,7 +265,8 @@ class DockAppIcon extends AppDisplay.AppIcon {
         let remaining = LAUNCH_BOUNCE_COUNT;
         this._bounceCycle(() => {
             remaining -= 1;
-            return this._launchBouncing && remaining > 0;
+            this._launchBouncing = remaining > 0 && this.app.state === Shell.AppState.STARTING;
+            return this._launchBouncing;
         });
     }
 
@@ -216,6 +274,7 @@ class DockAppIcon extends AppDisplay.AppIcon {
     // attention bounce rather than looping indefinitely until the user
     // notices, which would be more annoying than helpful.
     attentionBounce() {
+        this._launchBouncing = false;
         let remaining = ATTENTION_BOUNCE_COUNT;
         this._bounceCycle(() => {
             remaining -= 1;
@@ -281,7 +340,7 @@ class DockAppIcon extends AppDisplay.AppIcon {
         const running = this.app.is_window_backed() ||
             this.app.state !== Shell.AppState.STOPPED ||
             this.app.get_windows().length > 0;
-        if (running)
+        if (running && this._settings.dockShowIndicators)
             this._dot?.show();
         else
             this._dot?.hide();

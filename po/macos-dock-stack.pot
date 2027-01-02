@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: macOS Dock Stack\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-07-31 06:14-0300\n"
+"POT-Creation-Date: 2027-01-02 14:18-0300\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -23,264 +23,286 @@ msgid ""
 "persistent dock."
 msgstr ""
 
-#: prefs.js:25
+#: prefs.js:24
 msgid "Follow system"
 msgstr ""
 
-#: prefs.js:25
+#: prefs.js:24
 msgid "Light"
 msgstr ""
 
-#: prefs.js:25
+#: prefs.js:24
 msgid "Dark"
 msgstr ""
 
-#: prefs.js:29
+#: prefs.js:28
 msgid "Genie (macOS style)"
 msgstr ""
 
-#: prefs.js:29
+#: prefs.js:28
 msgid "GNOME Shell default"
 msgstr ""
 
-#: prefs.js:36
+#: prefs.js:35
 msgid "Automatic"
 msgstr ""
 
-#: prefs.js:36
+#: prefs.js:35
 msgid "Upward"
 msgstr ""
 
-#: prefs.js:36
+#: prefs.js:35
 msgid "Downward"
 msgstr ""
 
-#: prefs.js:43
+#: prefs.js:42
 msgid "Grid"
 msgstr ""
 
-#: prefs.js:43
+#: prefs.js:42
 msgid "Fan"
 msgstr ""
 
-#: prefs.js:43
+#: prefs.js:42
 msgid "List"
 msgstr ""
 
-#: prefs.js:61
+#: prefs.js:65
 msgid "Dock"
 msgstr ""
 
-#: prefs.js:65 prefs.js:148
+#: prefs.js:69 prefs.js:168
 msgid "Appearance"
 msgstr ""
 
-#: prefs.js:68
+#: prefs.js:72
 msgid "Color scheme"
 msgstr ""
 
-#: prefs.js:71 prefs.js:163
+#: prefs.js:75 prefs.js:183
 msgid "Layout"
 msgstr ""
 
-#: prefs.js:74
+#: prefs.js:78
 msgid "Icon size"
 msgstr ""
 
-#: prefs.js:75
+#: prefs.js:79
 msgid ""
 "Maximum size, in pixels: the dock shrinks icons on its own if they don't fit "
 "the screen"
 msgstr ""
 
-#: prefs.js:79
+#: prefs.js:83
 msgid "Screen edge margin"
 msgstr ""
 
-#: prefs.js:80
+#: prefs.js:84
 msgid "Distance between the dock and the bottom edge of the monitor"
 msgstr ""
 
-#: prefs.js:84
+#: prefs.js:88
 msgid "Gap between the dock and windows"
 msgstr ""
 
-#: prefs.js:85
+#: prefs.js:89
 msgid ""
 "Space reserved above the dock: pushes maximized windows up without moving "
 "the dock"
 msgstr ""
 
-#: prefs.js:89
+#: prefs.js:93
 msgid "Recent apps"
 msgstr ""
 
-#: prefs.js:90
-msgid "How many unpinned apps stay on the dock after closing (0 disables)"
+#: prefs.js:94
+msgid ""
+"Open apps count toward the limit and always stay visible. Set to 0 to hide "
+"closed apps."
 msgstr ""
 
-#: prefs.js:94
+#: prefs.js:98
 msgid "Auto-hide"
 msgstr ""
 
-#: prefs.js:95
+#: prefs.js:99
 msgid ""
 "The dock reserves no screen space and reveals itself when the cursor nears "
 "the edge"
 msgstr ""
 
-#: prefs.js:98
-msgid "Magnification"
-msgstr ""
-
-#: prefs.js:101
-msgid "Enlarge icons on hover"
-msgstr ""
-
-#: prefs.js:104
-msgid "Intensity"
+#: prefs.js:105
+msgid "Show badges"
 msgstr ""
 
 #: prefs.js:105
+msgid "Display counts reported by supported apps"
+msgstr ""
+
+#: prefs.js:106
+msgid "Show a dot below open apps"
+msgstr ""
+
+#: prefs.js:107
+msgid "Animate icons when opening apps"
+msgstr ""
+
+#: prefs.js:112
+msgid "App icons"
+msgstr ""
+
+#: prefs.js:118
+msgid "Magnification"
+msgstr ""
+
+#: prefs.js:121
+msgid "Enlarge icons on hover"
+msgstr ""
+
+#: prefs.js:124
+msgid "Intensity"
+msgstr ""
+
+#: prefs.js:125
 msgid "Maximum scale factor applied to the icon nearest the cursor"
 msgstr ""
 
-#: prefs.js:109
+#: prefs.js:129
 msgid "Range"
 msgstr ""
 
-#: prefs.js:110
+#: prefs.js:130
 msgid "Radius, in pixels, of the cursor's influence over neighboring icons"
 msgstr ""
 
-#: prefs.js:114
+#: prefs.js:134
 msgid "Minimize"
 msgstr ""
 
-#: prefs.js:117
+#: prefs.js:137
 msgid "Window minimize effect"
 msgstr ""
 
-#: prefs.js:127
+#: prefs.js:147
 msgid "General"
 msgstr ""
 
-#: prefs.js:131
+#: prefs.js:151
 msgid "Animation"
 msgstr ""
 
-#: prefs.js:134
+#: prefs.js:154
 msgid "Animation speed"
 msgstr ""
 
-#: prefs.js:135
+#: prefs.js:155
 msgid "Multiplier applied to the spring animation"
 msgstr ""
 
-#: prefs.js:139
+#: prefs.js:159
 msgid "Spring overshoot"
 msgstr ""
 
-#: prefs.js:140
+#: prefs.js:160
 msgid ""
 "Slightly overshoots the final value before settling (~3%), like on macOS"
 msgstr ""
 
-#: prefs.js:143
+#: prefs.js:163
 msgid "Delay between items"
 msgstr ""
 
-#: prefs.js:144
+#: prefs.js:164
 msgid "Milliseconds between each item starting to reveal"
 msgstr ""
 
-#: prefs.js:151
+#: prefs.js:171
 msgid "Blur intensity"
 msgstr ""
 
-#: prefs.js:154
+#: prefs.js:174
 msgid "Panel opacity"
 msgstr ""
 
-#: prefs.js:157
+#: prefs.js:177
 msgid "Shadow"
 msgstr ""
 
-#: prefs.js:157
+#: prefs.js:177
 msgid "Shows a dynamic shadow under the panel"
 msgstr ""
 
-#: prefs.js:160
+#: prefs.js:180
 msgid "Panel size"
 msgstr ""
 
-#: prefs.js:166
+#: prefs.js:186
 msgid "Display mode"
 msgstr ""
 
-#: prefs.js:169
+#: prefs.js:189
 msgid "Grid columns"
 msgstr ""
 
-#: prefs.js:172
+#: prefs.js:192
 msgid "Opening direction"
 msgstr ""
 
-#: prefs.js:217
+#: prefs.js:237
 msgid "Stacks"
 msgstr ""
 
-#: prefs.js:222
+#: prefs.js:242
 msgid "Configured folders"
 msgstr ""
 
-#: prefs.js:223
+#: prefs.js:243
 msgid ""
 "Each folder below appears as a dock icon; clicking it expands the stack from "
 "the icon itself."
 msgstr ""
 
-#: prefs.js:231
+#: prefs.js:251
 msgid "Add folder"
 msgstr ""
 
-#: prefs.js:257
+#: prefs.js:288
 msgid "No stacks configured"
 msgstr ""
 
-#: prefs.js:258
+#: prefs.js:289
 msgid "Use the “+” button above to add a folder"
 msgstr ""
 
-#: prefs.js:266
+#: prefs.js:297
 msgid "Name"
 msgstr ""
 
-#: prefs.js:302
+#: prefs.js:327
 msgid "Remove"
 msgstr ""
 
-#: prefs.js:312
+#: prefs.js:337
 msgid "Select folder for the stack"
 msgstr ""
 
-#: modules/dockAppIcon.js:89
+#: modules/dockAppIcon.js:111
 msgid "Remove from Dock"
 msgstr ""
 
-#: modules/dockManager.js:326
+#: modules/dockManager.js:340
 msgid "Applications"
 msgstr ""
 
-#: modules/dockManager.js:327
+#: modules/dockManager.js:341
 msgid "Trash"
 msgstr ""
 
-#: modules/dockManager.js:722
+#: modules/dockManager.js:723
 msgid "Clear Recent Apps"
 msgstr ""
 
-#: modules/dockManager.js:723
+#: modules/dockManager.js:724
 msgid "Dock Preferences…"
 msgstr ""
 

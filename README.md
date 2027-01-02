@@ -68,9 +68,13 @@ revertido ao desativar esta; reative-o você mesmo se quiser voltar.
 
 - Barra de vidro com blur real do fundo (`Shell.BlurEffect`), claro/escuro/
   automático seguindo `org.gnome.desktop.interface color-scheme`.
-- Magnificação gaussiana ao redor do cursor, como o Dock real.
+- Magnificação gaussiana ao redor do cursor. Os divisores acompanham os
+  ícones e a ampliação respeita o espaço disponível no monitor.
 - Apps fixados e apps abertos, separados pelos mesmos dois divisores que o
   macOS desenha; indicador de app aberto abaixo do ícone.
+- Selos numéricos e barras de progresso nos ícones de apps que enviam
+  dados pelo protocolo D-Bus `com.canonical.Unity.LauncherEntry`. O selo
+  desaparece quando o contador chega a zero e mostra **99+** acima de 99.
 - Arrastar para reordenar apps e stacks; soltar fora da dock desafixa.
 - Ocultar automaticamente, tamanho de ícone, margem e intensidade do blur —
   todos com efeito imediato, sem novo login.
@@ -89,6 +93,14 @@ revertido ao desativar esta; reative-o você mesmo se quiser voltar.
 
 `gnome-extensions prefs macos-dock-stack@eliasfarah.github.io`, ou pelo app
 **Extensões**.
+
+Em **Dock → Ícones dos apps**, você pode ligar ou desligar os selos, o
+ponto dos apps abertos e a animação de abertura de forma independente.
+Os três vêm ativados. A dock só exibe os contadores enviados pelos apps.
+
+Em **Dock → Apps recentes**, o limite inclui os apps abertos não
+fixados. Eles continuam visíveis mesmo acima do limite. Com o valor
+**0**, só aparecem os apps fixados e os que estão abertos.
 
 ## Desinstalação
 
@@ -122,6 +134,16 @@ modules/
 ```
 
 ## Desenvolvimento
+
+Os testes abaixo rodam sem compositor. O último cria um barramento D-Bus
+privado para simular apps enviando atualizações.
+
+```sh
+gjs -m tests/dockGeometry.test.js
+gjs -m tests/recentApps.test.js
+gjs -m tests/directory.test.js
+gjs -m tests/launcherEntry.test.js
+```
 
 Testar código novo do Shell na sessão real é arriscado — em Wayland uma
 falha do `gnome-shell` derruba a sessão inteira. Use uma sessão headless

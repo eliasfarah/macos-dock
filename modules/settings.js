@@ -43,6 +43,15 @@ export class StackSettings {
     get dockIconSize() { return this._gsettings.get_int('dock-icon-size'); }
     get dockEdgeMargin() { return this._gsettings.get_int('dock-edge-margin'); }
     get dockWindowGap() { return this._gsettings.get_int('dock-window-gap'); }
+    get dockShowBadges() {
+        return this._hasKey('dock-show-badges') && this._gsettings.get_boolean('dock-show-badges');
+    }
+    get dockShowIndicators() {
+        return !this._hasKey('dock-show-indicators') || this._gsettings.get_boolean('dock-show-indicators');
+    }
+    get dockAnimateLaunch() {
+        return !this._hasKey('dock-animate-launch') || this._gsettings.get_boolean('dock-animate-launch');
+    }
     get dockAutohide() { return this._gsettings.get_boolean('dock-autohide'); }
     get dockMagnificationEnabled() { return this._gsettings.get_boolean('dock-magnification-enabled'); }
     get dockMagnificationAmount() { return this._gsettings.get_double('dock-magnification-amount'); }

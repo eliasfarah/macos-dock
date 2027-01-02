@@ -28,7 +28,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { createGlassPanel, applyPanelRadius } from './glass.js';
-import { dockGeometryStatus, dockTargetY } from './dockGeometry.js';
+import { dockGeometryStatus, dockTargetY, fitMagnification } from './dockGeometry.js';
 import { LauncherEntryWatcher } from './launcherEntry.js';
 import { AppearanceManager, applyAppearanceClass, blurBrightnessFor } from './appearance.js';
 import { clamp, getActorGeometry, openWithApp } from './utils.js';
@@ -120,6 +120,8 @@ export class DockManager {
         this._contextMenu = null;
         this._contextMenuManager = null;
 
+        this._appMenuIcon = null;
+        this._showBadges = settings.dockShowBadges;
         this._appIcons = new Map(); // appId -> DockAppIcon
         this._stackIcons = new Map(); // stack id -> DockFolderIcon
         this._redisplayIdle = 0;
@@ -158,6 +160,8 @@ export class DockManager {
         this._magnifyLeaveId = 0;
         this._magnifyPointerX = null; // null == pointer is not over the row
         this._magnifyTicker = null;
+        this._magnifyTargets = null;
+        this._magnifySpace = 0;
         this._magnifySettledFrames = 0;
         this._dockBaseX = null;
         this._dockBaseWidth = null;
@@ -219,7 +223,7 @@ export class DockManager {
         // modules/launcherEntry.js for why this is the only channel that
         // carries a genuine total).
         this._launcherEntries = new LauncherEntryWatcher(
-            (appId, entry) => this._onLauncherEntry(appId, entry));
+            (appId, entry, attention) => this._onLauncherEntry(appId, entry, attention));
         this._launcherEntries.enable();
 
         this._queueRedisplay();
@@ -230,11 +234,15 @@ export class DockManager {
      * full redisplay: a transfer emits this signal several times a second
      * and rebuilding the whole row at that rate would be absurd.
      */
-    _onLauncherEntry(appId, entry) {
+    _onLauncherEntry(appId, entry, attention) {
         const icon = this._appIcons.get(appId);
-        icon?.setProgress(entry.progress);
-        if (entry.urgent)
-            icon?.attentionBounce();
+        if (!icon || icon._gone)
+            return;
+        icon.setProgress(entry.progress);
+        if (this._showBadges)
+            icon.setCount(entry.count);
+        if (attention)
+            icon.attentionBounce();
     }
 
     disable() {
@@ -393,7 +401,10 @@ export class DockManager {
             this._cancelScheduledHide();
             return Clutter.EVENT_PROPAGATE;
         });
-        this._dockActor.connect('leave-event', () => {
+        this._dockActor.connect('leave-event', (actor, event) => {
+            const next = event.get_related();
+            if (next && actor.contains(next))
+                return Clutter.EVENT_PROPAGATE;
             this._hideTooltip();
             this._scheduleHide();
             return Clutter.EVENT_PROPAGATE;
@@ -613,6 +624,10 @@ export class DockManager {
             this._revealDock();
             return Clutter.EVENT_PROPAGATE;
         });
+        this._autohideStrip.connect('leave-event', () => {
+            this._scheduleHide();
+            return Clutter.EVENT_PROPAGATE;
+        });
         this._layoutAutohideStrip();
     }
 
@@ -663,7 +678,7 @@ export class DockManager {
     }
 
     _scheduleHide() {
-        if (!this._settings.dockAutohide || this._dockHidden)
+        if (this._tearingDown || this._chromeGone || !this._settings.dockAutohide || this._dockHidden)
             return;
         this._cancelScheduledHide();
         this._autohideTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, AUTOHIDE_DELAY, () => {
@@ -672,7 +687,8 @@ export class DockManager {
             // while the pointer is still genuinely over it (a leave-event
             // also fires when the pointer merely crosses onto a child
             // actor).
-            if (!this._contextMenu?.isOpen && !this._pointerOverDock())
+            if (!this._chromeGone && !this._contextMenu?.isOpen &&
+                !this._appMenuIcon && !this._pointerOverDock())
                 this._hideDock();
             return GLib.SOURCE_REMOVE;
         });
@@ -709,6 +725,10 @@ export class DockManager {
         Main.uiGroup.add_child(this._contextMenu.actor);
         this._contextMenu.actor.hide();
         this._contextMenuManager.addMenu(this._contextMenu);
+        this._contextMenu.connect('open-state-changed', (_menu, open) => {
+            if (!open)
+                this._scheduleHide();
+        });
 
         this._dockActor.connect('button-press-event', (_actor, event) => {
             if (event.get_button() !== Clutter.BUTTON_SECONDARY)
@@ -1065,6 +1085,7 @@ export class DockManager {
         // widened) actor.
         this._dockBaseX = Math.round(x);
         this._dockBaseWidth = Math.round(width);
+        this._magnifySpace = workArea.width - margin * 2 - this._dockBaseWidth;
         this._dockTargetWidth = this._dockBaseWidth;
 
         this._dockActor.set_position(Math.round(x), Math.round(y));
@@ -1434,6 +1455,23 @@ export class DockManager {
         case 'dock-recent-apps':
             this._queueRedisplay();
             break;
+        case 'dock-show-indicators':
+            for (const icon of this._appIcons.values())
+                icon.syncRunningIndicator();
+            break;
+        case 'dock-animate-launch':
+            if (!this._settings.dockAnimateLaunch) {
+                for (const icon of this._appIcons.values())
+                    icon.stopLaunchBounce();
+            }
+            break;
+        case 'dock-show-badges':
+            this._showBadges = this._settings.dockShowBadges;
+            for (const [appId, icon] of this._appIcons) {
+                const entry = this._launcherEntries?.entries.get(appId);
+                icon.setCount(this._showBadges ? entry?.count : -1);
+            }
+            break;
         case 'dock-autohide':
             this._updateStrutTracking();
             this._updateAutohide();
@@ -1464,7 +1502,7 @@ export class DockManager {
         this._appliedIconSize = iconSize;
 
         for (const icon of this._appIcons.values())
-            icon.icon.setIconSize(iconSize);
+            icon.setIconSize(iconSize);
         for (const icon of this._stackIcons.values())
             icon.setIconSize(iconSize);
         this._trashIcon?.setIconSize(iconSize);
@@ -1602,13 +1640,22 @@ export class DockManager {
                 icon = null;
             }
             if (!icon) {
-                icon = this._watchIconLifetime(new DockAppIcon(app));
-                icon.icon.setIconSize(iconSize);
+                icon = this._watchIconLifetime(new DockAppIcon(app, this._settings));
+                icon.setIconSize(iconSize);
                 icon.set_pivot_point(0.5, 1); // grow upward from the dock's baseline
                 this._appIcons.set(appId, icon);
                 this._appsBox.add_child(icon);
                 this._wireDraggable(icon);
                 this._trackTooltip(icon, () => app.get_name());
+                icon.connect('menu-state-changed', (_icon, open) => {
+                    if (open) {
+                        this._appMenuIcon = icon;
+                        this._hideTooltip();
+                    } else if (this._appMenuIcon === icon) {
+                        this._appMenuIcon = null;
+                        this._scheduleHide();
+                    }
+                });
             }
             return icon;
         };
@@ -1624,6 +1671,8 @@ export class DockManager {
 
         if (this._sepRunning) {
             this._sepRunning.visible = favoriteApps.length > 0 && trailingApps.length > 0;
+            if (!this._sepRunning.visible)
+                this._sepRunning.translation_x = 0;
             this._appsBox.set_child_at_index(this._sepRunning, index++);
         }
 
@@ -1645,7 +1694,9 @@ export class DockManager {
                 ? () => this._forgetRecentApp(appId)
                 : null;
             icon.syncRunningIndicator();
-            icon.setProgress(this._launcherEntries?.entries.get(appId)?.progress ?? -1);
+            const entry = this._launcherEntries?.entries.get(appId);
+            icon.setProgress(entry?.progress ?? -1);
+            icon.setCount(this._showBadges ? entry?.count : -1);
         }
     }
 
@@ -1724,12 +1775,16 @@ export class DockManager {
             return;
         this._magnifyMotionId = this._iconBox.connect('motion-event', (_actor, event) => {
             const [stageX] = event.get_coords();
+            if (stageX === this._magnifyPointerX)
+                return Clutter.EVENT_PROPAGATE;
             this._magnifyPointerX = stageX;
             this._startMagnifyTicker();
             return Clutter.EVENT_PROPAGATE;
         });
-        this._magnifyLeaveId = this._iconBox.connect('leave-event', () => {
-            this._resetMagnification();
+        this._magnifyLeaveId = this._iconBox.connect('leave-event', (actor, event) => {
+            const next = event.get_related();
+            if (!next || !actor.contains(next))
+                this._resetMagnification();
             return Clutter.EVENT_PROPAGATE;
         });
     }
@@ -1777,6 +1832,11 @@ export class DockManager {
     _watchIconLifetime(icon) {
         icon.connect('destroy', () => {
             icon._gone = true;
+            this._magnifyTargets = null;
+            if (this._appMenuIcon === icon) {
+                this._appMenuIcon = null;
+                this._scheduleHide();
+            }
         });
         return icon;
     }
@@ -1790,6 +1850,9 @@ export class DockManager {
     _startMagnifyTicker() {
         if (!this._iconBox || this._tearingDown || this._chromeGone)
             return;
+        // Only pointer, layout and preference changes alter the targets.
+        // The frames that ease toward them reuse the same geometry.
+        this._magnifyTargets = null;
         this._magnifySettledFrames = 0;
         if (!this._magnifyTicker) {
             const ticker = Clutter.Timeline.new_for_actor(this._iconBox, 1000);
@@ -1807,6 +1870,7 @@ export class DockManager {
     }
 
     _stopMagnifyTicker() {
+        this._magnifyTargets = null;
         if (!this._magnifyTicker)
             return;
         this._magnifyTicker.stop();
@@ -1823,7 +1887,12 @@ export class DockManager {
      * simply "at rest", which is how the return-to-normal animation reuses
      * the exact same follow code instead of a separate spring.
      */
-    _magnificationTargets(icons) {
+    _magnificationTargets() {
+        const icons = this._magnifiableIcons();
+        for (const divider of [this._sepRunning, this._sepTrailing]) {
+            if (divider?.visible)
+                icons.push(divider);
+        }
         const pointerX = this._magnifyPointerX;
         if (pointerX === null) {
             // Returning to rest needs neither stage transforms nor sorting.
@@ -1852,39 +1921,14 @@ export class DockManager {
         const entries = icons
             .map(icon => {
                 const geometry = getActorGeometry(icon);
-                return { icon, restingCenterX: geometry.centerX - icon.translation_x };
+                const divider = icon === this._sepRunning || icon === this._sepTrailing;
+                return { icon, width: divider ? 0 : icon.width,
+                    restingCenterX: geometry.centerX - icon.translation_x };
             })
             .sort((a, b) => a.restingCenterX - b.restingCenterX);
 
-        const amount = this._settings.dockMagnificationAmount;
-        const range = this._settings.dockMagnificationRange;
-        for (const entry of entries) {
-            const distance = pointerX - entry.restingCenterX;
-            entry.scale = 1 + (amount - 1) * Math.exp(-(distance * distance) / (2 * range * range));
-        }
-
-        // Scaling an icon in place (pivot at bottom-center) grows it
-        // symmetrically left/right without the row's layout making any
-        // room for that growth, so two adjacent magnified icons would
-        // visually collide/overlap. Real macOS (and every other
-        // dock-magnify implementation) compensates by nudging each
-        // icon along X by half the accumulated "extra width" contributed
-        // by every already-grown icon on its near side, and away from
-        // every grown icon on its far side — a prefix-sum translation
-        // computed fresh each call, applied as translation_x (a
-        // transform, so it survives the BoxLayout relayout that would
-        // otherwise fight a plain set_position() the way it already did
-        // once in this codebase's grid/fan/stack item layout).
-        let totalExtra = 0;
-        for (const entry of entries) {
-            const extra = entry.icon.width * (entry.scale - 1);
-            entry.translation = totalExtra + extra / 2;
-            totalExtra += extra;
-        }
-        for (const entry of entries)
-            entry.translation -= totalExtra / 2;
-
-        return { entries, totalExtra };
+        return fitMagnification(entries, pointerX, this._settings.dockMagnificationAmount,
+            this._settings.dockMagnificationRange, this._magnifySpace);
     }
 
     /**
@@ -1900,17 +1944,16 @@ export class DockManager {
         if (this._tearingDown || this._chromeGone || !this._dockActor || !this._iconBox)
             return false;
 
-        const icons = this._magnifiableIcons();
-        if (icons.length === 0)
-            return false;
-
         // Clamped at both ends: get_delta() is 0 on a timeline's very first
         // frame, and after a stall (or a missed frame under load) it can
         // report long enough that `blend` saturates at 1 and the icons snap
         // to their target instead of easing into it.
         const dt = Math.min(50, Math.max(1, deltaMs));
         const blend = 1 - Math.exp(-dt / MAGNIFY_TAU);
-        const { entries, totalExtra } = this._magnificationTargets(icons);
+        const targets = this._magnifyTargets ?? this._magnificationTargets();
+        if (!this._magnifyTargets && !this._dragIcon && this._iconBox.has_allocation())
+            this._magnifyTargets = targets;
+        const { entries, totalExtra } = targets;
         let moving = false;
 
         for (const { icon, scale, translation } of entries) {
@@ -2071,6 +2114,7 @@ export class DockManager {
         icon._draggable.connectObject(
             'drag-begin', () => {
                 this._dragIcon = icon;
+                this._magnifyTargets = null;
                 this._hideTooltip();
             },
             'drag-end', () => this._onDragFinished(),

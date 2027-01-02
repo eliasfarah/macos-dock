@@ -54,17 +54,28 @@ import GLib from 'gi://GLib';
 const UNITY_BUS_NAME = 'com.canonical.Unity';
 const LAUNCHER_INTERFACE = 'com.canonical.Unity.LauncherEntry';
 const APPLICATION_URI_PREFIX = 'application://';
+const EMPTY_ENTRY = { progress: -1, count: -1, urgent: false };
+const PROPERTY_TYPES = Object.entries({
+    'progress': 'd',
+    'progress-visible': 'b',
+    'count': 'xiut',
+    'count-visible': 'b',
+    'urgent': 'b',
+});
 
 export class LauncherEntryWatcher {
     /**
-     * @param {function(string, object)} onUpdate - called with the app's
+     * @param {function(string, object, boolean)} onUpdate - called with the app's
      *   desktop-file id (e.g. "org.gnome.Nautilus.desktop") and
      *   `{ progress, count, urgent }`, where `progress` is 0..1 or -1 when
      *   the app is not reporting any, and `count` is -1 likewise.
+     *   The third argument marks a new request for attention.
      */
     constructor(onUpdate) {
         this._onUpdate = onUpdate;
         this._entries = new Map(); // desktop id -> { progress, count, urgent }
+        this._properties = new Map(); // desktop id -> sender -> last patch state
+        this._watches = new Map(); // unique bus name -> watch id
         this._signalId = 0;
         this._nameOwnerId = 0;
         this._connection = null;
@@ -87,7 +98,7 @@ export class LauncherEntryWatcher {
             null, // any object path — publishers pick their own
             null,
             Gio.DBusSignalFlags.NONE,
-            (conn, sender, path, iface, signal, params) => this._onSignal(params));
+            (conn, sender, path, iface, signal, params) => this._onSignal(sender, params));
 
         // Owning the name is what makes most publishers start emitting.
         // NONE (not REPLACE): if something else on this session already
@@ -108,8 +119,12 @@ export class LauncherEntryWatcher {
             Gio.bus_unown_name(this._nameOwnerId);
             this._nameOwnerId = 0;
         }
+        for (const watch of this._watches.values())
+            Gio.bus_unwatch_name(watch);
+        this._watches.clear();
         this._connection = null;
         this._entries.clear();
+        this._properties.clear();
     }
 
     /** Everything currently being reported, for a dock rebuild. */
@@ -117,43 +132,82 @@ export class LauncherEntryWatcher {
         return this._entries;
     }
 
-    _onSignal(params) {
-        // (s, a{sv}) — deep_unpack on the properties dictionary leaves the
-        // values as GVariants, so each is unpacked individually below
-        // rather than trusting a recursive unpack to guess the types.
-        let appUri, properties;
-        try {
-            [appUri, properties] = params.deep_unpack();
-        } catch (error) {
-            return; // malformed signal from some publisher; ignore it
-        }
-
-        if (typeof appUri !== 'string' || !appUri.startsWith(APPLICATION_URI_PREFIX))
+    _onSignal(sender, params) {
+        if (!this._connection || params.get_type_string() !== '(sa{sv})')
+            return;
+        const [appUri, properties] = params.deep_unpack();
+        if (!appUri.startsWith(APPLICATION_URI_PREFIX))
             return;
         const desktopId = appUri.slice(APPLICATION_URI_PREFIX.length);
         if (!desktopId)
             return;
 
-        const read = (key, fallback) => {
-            const value = properties?.[key];
-            return value instanceof GLib.Variant ? value.unpack() : fallback;
-        };
+        // Publishers send patches, sometimes even separating a value and
+        // its visibility switch. Never merge patches from different processes.
+        const publishers = this._properties.get(desktopId) ?? new Map();
+        const values = publishers.get(sender) ?? {};
+        const wasUrgent = values.urgent;
+        let changed = false;
+        for (const [key, types] of PROPERTY_TYPES) {
+            const value = properties[key];
+            if (!value || !types.includes(value.get_type_string()))
+                continue;
+            const raw = value.unpack();
+            if (typeof raw === 'number' && !Number.isFinite(raw))
+                continue;
+            if (values[key] !== raw) {
+                values[key] = raw;
+                changed = true;
+            }
+        }
+        if (!changed)
+            return;
 
-        // `progress-visible` is the authoritative switch: publishers leave a
-        // stale `progress` in the dictionary after a transfer finishes and
-        // rely on the flag to say it no longer means anything. Reading
-        // `progress` alone leaves a full bar stuck on the icon forever.
+        // Keep the most recent publisher last so an older, still running
+        // instance can resume reporting when its replacement exits.
+        publishers.delete(sender);
+        publishers.set(sender, values);
+        this._properties.set(desktopId, publishers);
+        if (!this._watches.has(sender)) {
+            const watch = Gio.bus_watch_name_on_connection(this._connection, sender,
+                Gio.BusNameWatcherFlags.NONE, null, () => this._forgetPublisher(sender));
+            this._watches.set(sender, watch);
+        }
+        this._publish(desktopId, values, values.urgent && !wasUrgent);
+    }
+
+    _forgetPublisher(sender) {
+        const watch = this._watches.get(sender);
+        if (!watch)
+            return;
+        Gio.bus_unwatch_name(watch);
+        this._watches.delete(sender);
+        for (const [id, publishers] of this._properties) {
+            if (!publishers.delete(sender))
+                continue;
+            if (!publishers.size)
+                this._properties.delete(id);
+            this._publish(id, [...publishers.values()].at(-1) ?? {});
+        }
+    }
+
+    _publish(desktopId, values, attention = false) {
+        const previous = this._entries.get(desktopId) ?? EMPTY_ENTRY;
         const entry = {
-            progress: read('progress-visible', false) ? read('progress', 0) : -1,
-            count: read('count-visible', false) ? read('count', 0) : -1,
-            urgent: !!read('urgent', false),
+            progress: values['progress-visible']
+                ? Math.min(1, Math.max(0, values.progress ?? 0)) : -1,
+            count: values['count-visible'] && values.count > 0 ? values.count : -1,
+            urgent: values.urgent ?? false,
         };
+        if (entry.progress === previous.progress && entry.count === previous.count &&
+            entry.urgent === previous.urgent)
+            return;
 
         if (entry.progress < 0 && entry.count < 0 && !entry.urgent)
             this._entries.delete(desktopId);
         else
             this._entries.set(desktopId, entry);
 
-        this._onUpdate?.(desktopId, entry);
+        this._onUpdate?.(desktopId, entry, attention && !previous.urgent);
     }
 }

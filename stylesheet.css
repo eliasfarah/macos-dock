@@ -279,6 +279,15 @@
   background-color: rgba(255, 255, 255, 0.16);
 }
 
+.macos-dock-count {
+  background-color: #e52e36;
+  color: white;
+  font-weight: bold;
+  text-align: center;
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
 /* macOS never draws a hover plate behind a Dock icon: pointing at one
  * magnifies it and names it, and that is the whole feedback. GNOME's
  * shared 'overview-tile' rules do draw an opaque rounded rectangle on

@@ -1,9 +1,8 @@
 /* prefs.js
  *
  * Preferences UI (Adwaita / GTK4, runs in a separate process from the
- * shell). Two pages: general animation/appearance/layout knobs bound
- * directly to GSettings, and a "Stacks" page to add/remove/rename the
- * folders that should behave as macOS-style Dock stacks.
+ * shell). General and dock settings bind directly to GSettings. The
+ * Stacks page manages folders in the dock.
  */
 
 import Adw from 'gi://Adw';
@@ -48,6 +47,11 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
         const gsettings = this.getSettings();
         const settings = new StackSettings(gsettings);
 
+        this._pendingRenames = new Map();
+        window.connect('close-request', () => {
+            this._flushRenames(settings);
+            return false;
+        });
         window.set_default_size(640, 720);
         window.add(this._buildGeneralPage(gsettings));
         window.add(this._buildDockPage(gsettings));
@@ -87,13 +91,29 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
         }));
         layoutGroup.add(this._spinRow(gsettings, 'dock-recent-apps', {
             title: _('Recent apps'),
-            subtitle: _('How many unpinned apps stay on the dock after closing (0 disables)'),
+            subtitle: _('Open apps count toward the limit and always stay visible. Set to 0 to hide closed apps.'),
             lower: 0, upper: 6, step: 1, digits: 0,
         }));
         layoutGroup.add(this._switchRow(gsettings, 'dock-autohide', {
             title: _('Auto-hide'),
             subtitle: _('The dock reserves no screen space and reveals itself when the cursor nears the edge'),
         }));
+
+        // Skip new keys if the local schema has yet to be recompiled.
+        let activityGroup = null;
+        for (const [key, title, subtitle] of [
+            ['dock-show-badges', _('Show badges'), _('Display counts reported by supported apps')],
+            ['dock-show-indicators', _('Show a dot below open apps')],
+            ['dock-animate-launch', _('Animate icons when opening apps')],
+        ]) {
+            if (!gsettings.settings_schema.has_key(key))
+                continue;
+            if (!activityGroup) {
+                activityGroup = new Adw.PreferencesGroup({ title: _('App icons') });
+                page.add(activityGroup);
+            }
+            activityGroup.add(this._switchRow(gsettings, key, { title, subtitle }));
+        }
 
         const magnifyGroup = new Adw.PreferencesGroup({ title: _('Magnification') });
         page.add(magnifyGroup);
@@ -180,7 +200,7 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
             lower, upper,
             step_increment: step,
             page_increment: step * 5,
-            value: digits === 0 ? gsettings.get_int(key) : gsettings.get_double(key),
+            value: gsettings.get_value(key).unpack(),
         });
         const row = new Adw.SpinRow({ title, subtitle: subtitle ?? null, adjustment, digits });
         gsettings.bind(key, row, 'value', Gio.SettingsBindFlags.DEFAULT);
@@ -246,7 +266,18 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
         return page;
     }
 
+    _flushRenames(settings) {
+        // A list refresh replaces every row. Commit pending edits before
+        // reading the stack list again, even inside the debounce window.
+        for (const [id, edit] of this._pendingRenames) {
+            GLib.Source.remove(edit.timeout);
+            settings.updateStack(id, { name: edit.name });
+        }
+        this._pendingRenames.clear();
+    }
+
     _refreshStacksList(group, settings) {
+        this._flushRenames(settings);
         for (const row of [...(this._stackRows ?? [])])
             group.remove(row);
         this._stackRows = [];
@@ -266,26 +297,20 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
             const row = new Adw.EntryRow({ title: _('Name'), text: stack.name });
             row.add_suffix(this._removeButton(settings, stack.id, group));
 
-            // Debounced, not written on every keystroke: this same
-            // 'stacks' GSettings key is also watched by the running
-            // extension's DockIntegration, which rebuilds every dock
-            // icon on the real desktop on each change — writing per
-            // character would flicker the live dock while typing.
             row.connect('changed', () => {
-                if (row._saveTimeoutId)
-                    GLib.Source.remove(row._saveTimeoutId);
-                row._saveTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-                    row._saveTimeoutId = 0;
-                    settings.updateStack(stack.id, { name: row.text });
+                const pending = this._pendingRenames.get(stack.id);
+                if (pending)
+                    GLib.Source.remove(pending.timeout);
+                const name = row.text;
+                const timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                    this._pendingRenames.delete(stack.id);
+                    settings.updateStack(stack.id, { name });
                     return GLib.SOURCE_REMOVE;
                 });
-            });
-            row.connect('destroy', () => {
-                if (row._saveTimeoutId)
-                    GLib.Source.remove(row._saveTimeoutId);
+                this._pendingRenames.set(stack.id, { name, timeout });
             });
 
-            const path = new Adw.ActionRow({ subtitle: stack.path, selectable: false });
+            const path = new Adw.ActionRow({ subtitle: GLib.markup_escape_text(stack.path, -1), selectable: false });
             path.add_css_class('dim-label');
 
             group.add(row);
@@ -316,6 +341,8 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
                 if (!file)
                     return;
                 const path = file.get_path();
+                if (!path)
+                    return; // GIO enumeration requires a local filesystem path
                 if (settings.getStacks().some(s => s.path === path))
                     return; // already configured — avoid a duplicate dock icon
                 settings.addStack({
@@ -326,7 +353,8 @@ export default class MacosDockStackPreferences extends ExtensionPreferences {
                 });
                 onDone();
             } catch (error) {
-                if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) &&
+                    !error.matches?.(Gtk.DialogError, Gtk.DialogError.DISMISSED))
                     console.error('macos-dock-stack: failed to add folder', error);
             }
         });
